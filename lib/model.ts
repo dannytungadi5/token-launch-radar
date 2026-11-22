@@ -117,6 +117,8 @@ export interface RadarData {
   };
   watchlist_size: number;
   board_size: number;
+  protocols_total: number;
+  universe: { label: string; count: number }[];
   odds_by_category: { category: string; odds: number; listed: number; total: number }[];
   header: string[];
   rows: (string | number | null)[][];
@@ -499,6 +501,15 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, fdv: number, 
   ];
 }
 
+/** The per-$1,000 net verdict, the same arithmetic the farm plan's claim step spells out. */
+export function verdictNet(p: SnapshotProtocol, age: number | null, fdv: number, odds: number): number {
+  const capital = capitalFor(p);
+  const hold = holdWeeksFor(age);
+  const sharePer1k = Math.round(0.05 * fdv * (1000 / (p.tvl_usd + 1000)) * Math.min(1, (hold * 7) / 84));
+  const costTotal = Math.round(capital * 0.01 + 12);
+  return Math.round(sharePer1k * odds) - costTotal;
+}
+
 /** A step as one string: its action, then its cost and time, within the gate's 20..600 characters. */
 export function stepText(step: FarmStep): string {
   let s = `${step.text} Cost: ${step.cost}. Time: ${step.time}.`;
@@ -547,12 +558,37 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     implied_value_usd: s.ev,
     model: {
       implied_fdv_usd: s.fdv,
-      token_odds: Math.round(s.odds * 1000) / 1000,
+      token_odds: s.odds,
       band_p25_usd: Math.max(1, Math.round(s.fdv * Math.exp(bands.q25))),
       band_p75_usd: Math.max(1, Math.round(s.fdv * Math.exp(bands.q75))),
     },
     farm_steps: farmSteps(s.p, s.age, s.fdv, s.ev, s.odds).map(stepText),
   }));
+
+  // The whole snapshot accounted for: every record lands in exactly one of these buckets.
+  const compSet = new Set(comps(snapshot).map((p) => p.slug));
+  let otherListed = 0, outCategory = 0, outWrapped = 0, outVersioned = 0, outExchange = 0;
+  for (const p of snapshot.protocols) {
+    if (!isPreToken(p)) {
+      if (!compSet.has(p.slug)) otherListed++;
+      continue;
+    }
+    if (chosen.has(p.slug)) continue;
+    if (EXCLUDED_CATEGORIES.has(p.category ?? '')) outCategory++;
+    else if (WRAPPED_WORD.test(p.name)) outWrapped++;
+    else if (VERSIONED.test(p.name)) outVersioned++;
+    else outExchange++;
+  }
+  const universe = [
+    { label: 'watchlist, ranked', count: snapshot.watchlist.length },
+    { label: 'early, ranked', count: board.length - snapshot.watchlist.length },
+    { label: 'live comps', count: compSet.size },
+    { label: 'other listed', count: otherListed },
+    { label: 'out: bridge/staking/CEX', count: outCategory },
+    { label: 'out: wrapped/staked', count: outWrapped },
+    { label: 'out: versioned', count: outVersioned },
+    { label: 'out: exchange-prefixed', count: outExchange },
+  ];
 
   const fitBeta = finalFit.beta;
   const radar: RadarData = {
@@ -575,10 +611,12 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     },
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
+    protocols_total: snapshot.protocols.length,
+    universe,
     odds_by_category: [...odds.entries()]
       .map(([category, o]) => ({ category, odds: Math.round(o.odds * 1000) / 1000, listed: o.listed, total: o.total }))
       .sort((a, b) => b.total - a.total || (a.category < b.category ? -1 : 1)),
-    header: ['rank', 'slug', 'name', 'category', 'chains', 'tvl', 'chg7d', 'age_d', 'fdv', 'odds', 'ev', 'watch'],
+    header: ['rank', 'slug', 'name', 'category', 'chains', 'tvl', 'chg7d', 'age_d', 'fdv', 'odds', 'ev', 'watch', 'net'],
     rows: board.map((r) => [
       r.rank,
       r.slug,
@@ -592,6 +630,7 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       r.model.token_odds,
       r.implied_value_usd,
       watch.has(r.slug) ? 1 : 0,
+      verdictNet(bySlug.get(r.slug)!, r.age_days, r.model.implied_fdv_usd, r.model.token_odds),
     ]),
     live: comps(snapshot)
       .sort((a, b) => b.mcap_usd! - a.mcap_usd! || b.tvl_usd - a.tvl_usd)
