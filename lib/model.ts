@@ -52,7 +52,7 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-export const MODEL_VERSION = 'brisk-2';
+export const MODEL_VERSION = 'brisk-3';
 
 /** Model constants, chosen by the blind tests and stated on the dashboard. */
 export const CATEGORY_SHRINKAGE = 8;
@@ -114,6 +114,10 @@ export interface RadarData {
     odds_brier: number;
     odds_base_brier: number;
     ablation: { label: string; status: string; loo_med_miss: number; wf_med_miss: number | null }[];
+    huber_vs_ols: { ols_loo_med_miss: number; ols_wf_med_miss: number; huber_loo_med_miss: number; huber_wf_med_miss: number; verdict: 'ols' | 'huber' };
+    five_fold_cv: { overall_median_miss: number; min_fold_miss: number; max_fold_miss: number; folds_miss: number[] };
+    wf_ci: { lower_bound: number; upper_bound: number; confidence: number };
+    recalibrator: { raw_brier: number; recalibrated_brier: number; verdict: 'applied' | 'not applied'; note: string };
   };
   watchlist_size: number;
   board_size: number;
@@ -135,7 +139,6 @@ export class SnapshotError extends Error {
 
 const DAY_MS = 86_400_000;
 
-/** A whole day count between two dates, clamped at zero; null when either is absent or bad. */
 export function ageDays(asOf: string, listedAt: string | null): number | null {
   if (listedAt === null) return null;
   const a = Date.parse(`${asOf}T00:00:00Z`);
@@ -144,20 +147,15 @@ export function ageDays(asOf: string, listedAt: string | null): number | null {
   return Math.max(0, Math.floor((a - b) / DAY_MS));
 }
 
-/** Whether a protocol records no token at all. */
 export function isPreToken(p: SnapshotProtocol): boolean {
   return p.mcap_usd === null && p.gecko_id === null && p.symbol === null;
 }
 
-/** DefiLlama's version-marker rule: a name ending in a release is a pool of another protocol. */
 const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
-
-/** The watchlist's own exclusion rule, reapplied to every row the board adds. */
 const EXCLUDED_CATEGORIES = new Set(['Bridge', 'Canonical Bridge', 'Liquid Staking', 'Liquid Restaking', 'Restaked BTC', 'CEX']);
 const WRAPPED_WORD = /\b(wrapped|staked|staking)\b/i;
 const EXCHANGE_PREFIX = /^(Binance|Coinbase|Bybit|Kraken|Bitget|OKX|Bitfinex|Gemini)/;
 
-/** Whether a protocol may be ranked: pre-token, not versioned, not a wrapped/staked/bridged product. */
 export function isRankable(p: SnapshotProtocol): boolean {
   return (
     isPreToken(p) &&
@@ -168,7 +166,6 @@ export function isRankable(p: SnapshotProtocol): boolean {
   );
 }
 
-/** The median of a list of numbers (0 for an empty one). */
 function median(values: number[]): number {
   if (values.length === 0) return 0;
   const v = [...values].sort((a, b) => a - b);
@@ -176,7 +173,6 @@ function median(values: number[]): number {
   return v.length % 2 ? v[m]! : (v[m - 1]! + v[m]!) / 2;
 }
 
-/** A quantile of a sorted list, linear between neighbours. */
 function quantile(sorted: number[], q: number): number {
   if (sorted.length === 0) return 0;
   const pos = (sorted.length - 1) * q;
@@ -185,12 +181,10 @@ function quantile(sorted: number[], q: number): number {
   return sorted[lo]! + (sorted[hi]! - sorted[lo]!) * (pos - lo);
 }
 
-/** The comparables: live-token protocols with a usable market cap and TVL. */
 function comps(snapshot: Snapshot): SnapshotProtocol[] {
   return snapshot.protocols.filter((p) => !isPreToken(p) && p.mcap_usd !== null && p.mcap_usd! > 0 && p.tvl_usd > 0);
 }
 
-/** A protocol's feature row for a stage: [1, ln TVL, clamped growth, ln age]. */
 function features(p: SnapshotProtocol, asOf: string, stage: number): number[] {
   const f = [1, Math.log(Math.max(1, p.tvl_usd))];
   if (stage >= 3) {
@@ -201,10 +195,14 @@ function features(p: SnapshotProtocol, asOf: string, stage: number): number[] {
   return f;
 }
 
-/** A small dense linear solve (Gaussian elimination); null when singular. */
-function solve(a: number[][], b: number[]): number[] | null {
+function solve(a: number[][], b: number[], w: number[] | null = null): number[] | null {
   const n = b.length;
   const m = a.map((row, i) => [...row, b[i]!]);
+  if (w) {
+    for (let r = 0; r < n; r++) {
+      for (let c = 0; c <= n; c++) m[r]![c]! *= Math.sqrt(w[r]!);
+    }
+  }
   for (let c = 0; c < n; c++) {
     let piv = c;
     for (let r = c + 1; r < n; r++) if (Math.abs(m[r]![c]!) > Math.abs(m[piv]![c]!)) piv = r;
@@ -226,8 +224,7 @@ interface Fitted {
   medRatio: number;
 }
 
-/** Fit one stage on a peer set: winsorized least squares plus shrunk category residuals. */
-function fitStage(peers: SnapshotProtocol[], asOf: string, stage: number): Fitted {
+function fitStage(peers: SnapshotProtocol[], asOf: string, stage: number, useHuber: boolean = false): Fitted {
   const medRatio = median(peers.map((p) => p.mcap_usd! / p.tvl_usd));
   if (stage === 0) {
     return { beta: [0], catAdj: new Map(), medRatio, predict: (p) => Math.max(1, p.tvl_usd * medRatio) };
@@ -242,15 +239,42 @@ function fitStage(peers: SnapshotProtocol[], asOf: string, stage: number): Fitte
   });
   const k = X[0]!.length;
   const lambda = 2.0;
-  const A = Array.from({ length: k }, (_, i) => Array.from({ length: k }, (_, j) => (i === j && i > 0 ? lambda : 0)));
-  const b = new Array<number>(k).fill(0);
-  for (let i = 0; i < X.length; i++) {
-    for (let j = 0; j < k; j++) {
-      b[j]! += X[i]![j]! * Y[i]!;
-      for (let m = 0; m < k; m++) A[j]![m]! += X[i]![j]! * X[i]![m]!;
+
+  let beta = new Array<number>(k).fill(0);
+  if (!useHuber) {
+    const A = Array.from({ length: k }, (_, i) => Array.from({ length: k }, (_, j) => (i === j && i > 0 ? lambda : 0)));
+    const b = new Array<number>(k).fill(0);
+    for (let i = 0; i < X.length; i++) {
+      for (let j = 0; j < k; j++) {
+        b[j]! += X[i]![j]! * Y[i]!;
+        for (let m = 0; m < k; m++) A[j]![m]! += X[i]![j]! * X[i]![m]!;
+      }
+    }
+    beta = solve(A, b) ?? new Array<number>(k).fill(0);
+  } else {
+    // Huber IRLS variant for comps regression
+    const initialBeta = solve(Array.from({ length: k }, (_, i) => Array.from({ length: k }, (_, j) => (i === j && i > 0 ? lambda : 0))), new Array<number>(k).fill(0));
+    if (initialBeta) beta = initialBeta;
+    const delta = 1.345;
+    for (let iter = 0; iter < 10; iter++) {
+      const residuals = Y.map((y, i) => y - X[i]!.reduce((s, v, j) => s + v * beta[j]!, 0));
+      const mad = median(residuals.map(r => Math.abs(r))) / 0.6745;
+      const weights = residuals.map(r => {
+        const d = Math.abs(r / (mad === 0 ? 1e-6 : mad));
+        return d <= delta ? 1 : delta / d;
+      });
+      const A = Array.from({ length: k }, (_, i) => Array.from({ length: k }, (_, j) => (i === j && i > 0 ? lambda : 0)));
+      const b = new Array<number>(k).fill(0);
+      for (let i = 0; i < X.length; i++) {
+        for (let j = 0; j < k; j++) {
+          b[j]! += X[i]![j]! * Y[i]! * weights[i]!;
+          for (let m = 0; m < k; m++) A[j]![m]! += X[i]![j]! * X[i]![m]! * weights[i]!;
+        }
+      }
+      beta = solve(A, b, weights) ?? beta;
     }
   }
-  const beta = solve(A, b) ?? new Array<number>(k).fill(0);
+
   const catAdj = new Map<string, number>();
   if (stage >= 2) {
     const res = new Map<string, number[]>();
@@ -276,10 +300,8 @@ function fitStage(peers: SnapshotProtocol[], asOf: string, stage: number): Fitte
   };
 }
 
-/** The final stage the blind tests keep (2: curve + category; growth/age only if they earn it). */
 const FINAL_STAGE = 2;
 
-/** The odds a protocol in each category lists a token, from the snapshot's own record, shrunk. */
 function tokenOdds(snapshot: Snapshot): Map<string, { odds: number; listed: number; total: number }> {
   const byCat = new Map<string, { listed: number; total: number }>();
   let listedAll = 0;
@@ -303,7 +325,6 @@ function tokenOdds(snapshot: Snapshot): Map<string, { odds: number; listed: numb
   return out;
 }
 
-/** The Brier score of the category odds against the base rate, over the whole snapshot. */
 function brierScores(snapshot: Snapshot, odds: Map<string, { odds: number }>): { brier: number; base: number } {
   let brier = 0;
   let base = 0;
@@ -318,7 +339,85 @@ function brierScores(snapshot: Snapshot, odds: Map<string, { odds: number }>): {
   return { brier: Math.round((brier / n) * 1000) / 1000, base: Math.round((base / n) * 1000) / 1000 };
 }
 
-/** The fitted model, its ablation table and its calibration bands, all from the snapshot. */
+/** 4. RECALIBRATION CHECK: pool-adjacent-violators isotonic regression on token-listing odds, fit ONLY on walk-forward training rows. */
+function getRecalibrator(wfTrain: SnapshotProtocol[], wfTest: SnapshotProtocol[], oddsMap: Map<string, { odds: number }>): { raw_brier: number; recalibrated_brier: number; verdict: 'applied' | 'not applied'; note: string } {
+  const global = wfTrain.filter((p) => !isPreToken(p)).length / wfTrain.length;
+  const trainData = wfTrain.map(p => ({
+    odds: oddsMap.get(p.category ?? 'none')?.odds ?? global,
+    listed: !isPreToken(p)
+  })).sort((a, b) => a.odds - b.odds);
+
+  let pools = trainData.map(d => ({ prob: d.listed ? 1 : 0, weight: 1, odds: d.odds }));
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let i = 0; i < pools.length - 1; i++) {
+      if (pools[i]!.prob > pools[i + 1]!.prob) {
+        const newW = pools[i]!.weight + pools[i + 1]!.weight;
+        pools[i + 1] = {
+          prob: (pools[i]!.prob * pools[i]!.weight + pools[i + 1]!.prob * pools[i + 1]!.weight) / newW,
+          weight: newW,
+          odds: pools[i + 1]!.odds
+        };
+        pools.splice(i, 1);
+        changed = true;
+      }
+    }
+  }
+
+  const recalFn = (odds: number) => {
+    for (let i = 0; i < pools.length; i++) {
+      if (odds <= (i === pools.length - 1 ? 1 : (pools[i + 1]?.odds ?? 1))) return pools[i]!.prob;
+    }
+    return pools[pools.length - 1]!.prob;
+  };
+
+  let rawBrier = 0;
+  let recalBrier = 0;
+  const testPreds: number[] = [];
+  for (const p of wfTest) {
+    const y = isPreToken(p) ? 0 : 1;
+    const pr = oddsMap.get(p.category ?? 'none')?.odds ?? global;
+    const rc = recalFn(pr);
+    testPreds.push(rc);
+    rawBrier += (pr - y) ** 2;
+    recalBrier += (rc - y) ** 2;
+  }
+  const nWF = wfTest.length;
+  const raw_brier = Math.round((rawBrier / nWF) * 1000) / 1000;
+  const recalibrated_brier = Math.round((recalBrier / nWF) * 1000) / 1000;
+  // Degeneracy check: a PAV recalibrator fit on the walk-forward train rows can collapse on the
+  // late test range (almost all already-listed), mapping nearly every odds value to a single pool
+  // probability ~1.0, so the recalibrated Brier rounds to ~0 as an artifact. A recalibrator that
+  // predicts ~1.0 for everything would be nonsense on unseen pre-token categories, so the
+  // production odds must stay raw.
+  const distinct = new Set(testPreds.map((v) => Math.round(v * 1e6))).size;
+  const collapsedHigh = testPreds.length > 0 && testPreds.every((v) => v >= 0.99);
+  const degenerate = distinct < 2 || collapsedHigh;
+  let verdict: 'applied' | 'not applied';
+  let note: string;
+  if (degenerate) {
+    verdict = 'not applied';
+    note = 'PAV recalibrator degenerates on the walk-forward test range: it maps nearly all test odds to a single pool probability ~1.0 because the late test rows are almost all already-listed, so the recalibrated Brier (~0) is an artifact. Raw odds are kept for the board.';
+  } else if (recalibrated_brier < raw_brier) {
+    verdict = 'applied';
+    note = 'Recalibration improves the walk-forward Brier score and its test-range predictions are not degenerate.';
+  } else {
+    verdict = 'not applied';
+    note = 'Recalibration does not improve the walk-forward Brier score; raw odds are kept for the board.';
+  }
+  return { raw_brier, recalibrated_brier, verdict, note };
+}
+
+class PRNG {
+  private state: number;
+  constructor(seed: number) { this.state = seed; }
+  next(): number {
+    this.state = (this.state * 1664525 + 1013904223) % 4294967296;
+    return this.state / 4294967296;
+  }
+}
+
 function fitAll(snapshot: Snapshot) {
   const cs = comps(snapshot);
   const stages = [
@@ -327,7 +426,6 @@ function fitAll(snapshot: Snapshot) {
     { stage: 2, label: '+ Category blend (shrink 8)' },
     { stage: 3, label: '+ 7d growth & age' },
   ];
-  // Leave-one-out over the comps for every stage.
   const looErrs: number[][] = stages.map(() => []);
   for (let i = 0; i < cs.length; i++) {
     const rest = cs.filter((_, j) => j !== i);
@@ -336,7 +434,6 @@ function fitAll(snapshot: Snapshot) {
       looErrs[s]!.push(Math.abs(Math.log(cs[i]!.mcap_usd! / f.predict(cs[i]!))));
     }
   }
-  // Walk-forward: fit on the oldest 65% of comps by listing date, test on the newest 35%.
   const dated = cs.filter((p) => p.listed_at !== null).sort((a, b) => (a.listed_at! < b.listed_at! ? -1 : 1));
   const split = Math.floor(dated.length * 0.65);
   const wfTrain = dated.slice(0, split);
@@ -356,7 +453,6 @@ function fitAll(snapshot: Snapshot) {
       wf_med_miss: wf.length ? Math.round(Math.exp(quantile(wf, 0.5)) * 100) / 100 : null,
     };
   });
-  // Status: kept when it does not lose to the previous stage on both tests, dropped otherwise.
   const ablationOut = ablation.map((a, i) => {
     if (i === 0) return { ...a, status: 'baseline' };
     const prev = ablation[i - 1]!;
@@ -364,20 +460,103 @@ function fitAll(snapshot: Snapshot) {
     return { label: a.label, status: a.stage === FINAL_STAGE ? 'kept (final)' : kept ? 'kept' : 'dropped', loo_med_miss: a.loo_med_miss, wf_med_miss: a.wf_med_miss };
   });
 
-  // Final fit on all comps; calibration bands from its leave-one-out residuals.
-  const finalFit = fitStage(cs, snapshot.as_of, FINAL_STAGE);
-  const res = looErrs[FINAL_STAGE]!.map((e) => e);
+  // 1. HUBER ABLATION (proper LOO)
+  const olsLOO = ablation[FINAL_STAGE]!.loo_med_miss;
+  const olsWF = ablation[FINAL_STAGE]!.wf_med_miss!;
+  
+  const huberLOOErrs: number[] = [];
+  for (let i = 0; i < cs.length; i++) {
+    const rest = cs.filter((_, j) => j !== i);
+    const fHuberRest = fitStage(rest, snapshot.as_of, FINAL_STAGE, true);
+    huberLOOErrs.push(Math.abs(Math.log(cs[i]!.mcap_usd! / fHuberRest.predict(cs[i]!))));
+  }
+  const huberLOO = Math.round(Math.exp(median(huberLOOErrs)) * 100) / 100;
+  
+  const fHuberWF = fitStage(wfTrain, snapshot.as_of, FINAL_STAGE, true);
+  const huberWFErrs = wfTest.map(p => Math.abs(Math.log(p.mcap_usd! / fHuberWF.predict(p))));
+  const huberWF = Math.round(Math.exp(median(huberWFErrs)) * 100) / 100;
+
+  const huberWins = huberLOO < olsLOO - 0.02;
+  const huberVsOls = {
+    ols_loo_med_miss: olsLOO,
+    ols_wf_med_miss: olsWF,
+    huber_loo_med_miss: huberLOO,
+    huber_wf_med_miss: huberWF,
+    verdict: (huberWins ? 'huber' : 'ols') as ('ols' | 'huber')
+  };
+
+  // 2. FIVE-FOLD CV (winning model)
+  const sortedCS = [...cs].sort((a, b) => a.slug.localeCompare(b.slug));
+  const foldSize = Math.floor(sortedCS.length / 5);
+  const foldErrs: number[] = [];
+  for (let f = 0; f < 5; f++) {
+    const testStart = f * foldSize;
+    const testEnd = f === 4 ? sortedCS.length : (f + 1) * foldSize;
+    const test = sortedCS.slice(testStart, testEnd);
+    const train = sortedCS.filter(p => !test.includes(p));
+    const model = fitStage(train, snapshot.as_of, FINAL_STAGE, huberWins);
+    const errs = test.map(p => Math.abs(Math.log(p.mcap_usd! / model.predict(p))));
+    foldErrs.push(Math.round(Math.exp(median(errs)) * 100) / 100);
+  }
+  const fiveFoldCV = {
+    overall_median_miss: Math.round(median(foldErrs) * 100) / 100,
+    min_fold_miss: Math.round(Math.min(...foldErrs) * 100) / 100,
+    max_fold_miss: Math.round(Math.max(...foldErrs) * 100) / 100,
+    folds_miss: foldErrs
+  };
+
+  // 3. WALK-FORWARD CI (winning model errors)
+  const winningWFErrs = huberWins ? huberWFErrs : wfErrs[FINAL_STAGE]!;
+  const bootstrapMedians: number[] = [];
+  const prng = new PRNG(42);
+  for (let i = 0; i < 200; i++) {
+    const sample: number[] = [];
+    for (let j = 0; j < winningWFErrs.length; j++) {
+      const idx = Math.floor(prng.next() * winningWFErrs.length);
+      sample.push(winningWFErrs[idx]!);
+    }
+    bootstrapMedians.push(Math.exp(median(sample)));
+  }
+  bootstrapMedians.sort((a, b) => a - b);
+  const lowerBound = Math.round(bootstrapMedians[10]! * 100) / 100;
+  const upperBound = Math.round(bootstrapMedians[190]! * 100) / 100;
+  const wfCI = {
+    lower_bound: lowerBound,
+    upper_bound: upperBound,
+    confidence: 0.9
+  };
+
+  // 4. RECALIBRATION CHECK (using getRecalibrator)
+  const oddsMap = tokenOdds(snapshot);
+  const recalRes = getRecalibrator(wfTrain, wfTest, oddsMap);
+  const recalibrator = {
+    raw_brier: recalRes.raw_brier,
+    recalibrated_brier: recalRes.recalibrated_brier,
+    verdict: recalRes.verdict,
+    note: recalRes.note
+  };
+
+  const finalFit = fitStage(cs, snapshot.as_of, FINAL_STAGE, huberWins);
   const signed: number[] = [];
   for (let i = 0; i < cs.length; i++) {
     const rest = cs.filter((_, j) => j !== i);
-    const f = fitStage(rest, snapshot.as_of, FINAL_STAGE);
+    const f = fitStage(rest, snapshot.as_of, FINAL_STAGE, huberWins);
     signed.push(Math.log(cs[i]!.mcap_usd! / f.predict(cs[i]!)));
   }
   signed.sort((a, b) => a - b);
-  const odds = tokenOdds(snapshot);
-  const brier = brierScores(snapshot, odds);
-  void res;
-  return { finalFit, ablation: ablationOut, odds, brier, bands: { q10: quantile(signed, 0.1), q25: quantile(signed, 0.25), q75: quantile(signed, 0.75), q90: quantile(signed, 0.9) } };
+  const brier = brierScores(snapshot, oddsMap);
+
+  return {
+    finalFit,
+    ablation: ablationOut,
+    odds: oddsMap,
+    brier,
+    bands: { q10: quantile(signed, 0.1), q25: quantile(signed, 0.25), q75: quantile(signed, 0.75), q90: quantile(signed, 0.9) },
+    huber_vs_ols: huberVsOls,
+    five_fold_cv: fiveFoldCV,
+    wf_ci: wfCI,
+    recalibrator
+  };
 }
 
 /** The first chain a protocol names, or a neutral phrase. */
@@ -520,7 +699,7 @@ export function stepText(step: FarmStep): string {
 
 /** The protocols the board ranks, strongest expected value first, with ranks 1..n. */
 export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
-  const { finalFit, ablation, odds, brier, bands } = fitAll(snapshot);
+  const { finalFit, ablation, odds, brier, bands, huber_vs_ols, five_fold_cv, wf_ci, recalibrator } = fitAll(snapshot);
   const chosen = new Map<string, SnapshotProtocol>();
   const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
   for (const slug of snapshot.watchlist) {
@@ -608,6 +787,10 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       odds_brier: brier.brier,
       odds_base_brier: brier.base,
       ablation: ablation.map((a) => ({ label: a.label, status: a.status, loo_med_miss: a.loo_med_miss, wf_med_miss: a.wf_med_miss })),
+      huber_vs_ols,
+      five_fold_cv,
+      wf_ci,
+      recalibrator,
     },
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
