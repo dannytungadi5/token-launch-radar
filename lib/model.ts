@@ -74,6 +74,14 @@
 //      eventual token. The raw FDV and the odds ride beside it in every row, with a calibration band from the
 //      leave-one-out residual quantiles.
 //
+//   8. SET-ASIDE COVERAGE. Pre-token protocols the watchlist's own rules exclude (bridges, staking,
+//      wrapped or staked products, version-marked pools and exchange-prefixed entries) are not ranked on the
+//      board, but none is left unpriced: setAsideRows() gives every one of them a stated FDV, odds, expected
+//      value and calibration band, plus the rule that set it aside. buildBoard() returns these rows as a third
+//      top-level `setaside` key, sorted by expected value. It is deliberately NOT nested in `radar`: main.ts
+//      builds dashboard data.js from `radar` alone, so that artifact stays untouched for a later session;
+//      board.json keeps only the original 198 ranked rows.
+//
 // The board covers the snapshot's whole pre-token universe (no market cap, no CoinGecko id, no symbol), minus
 // CEX entries, version-marked pools and the wrapped, staked or bridged products of tokens that already trade -
 // the watchlist's own rule, applied to every row the board adds. The floor is a floor, never a ceiling: the early
@@ -145,6 +153,23 @@ export interface BoardRow {
     band_p75_usd: number;
   };
   farm_steps: string[];
+}
+
+/** One set-aside row: a pre-token protocol the watchlist rules exclude, still priced and explained. */
+export interface SetAsideRow {
+  slug: string;
+  name: string;
+  category: string | null;
+  chains: string[];
+  tvl_usd: number;
+  change_7d: number | null;
+  age_days: number | null;
+  implied_fdv_usd: number;
+  token_odds: number;
+  ev_usd: number;
+  band_p25_usd: number;
+  band_p75_usd: number;
+  reason: string;
 }
 
 /** Everything the dashboard needs: the board, the comps, the fit, the ablation and the odds. */
@@ -273,7 +298,7 @@ function solve(matrixA: number[][], vectorB: number[], weights: number[] | null 
   return augmentedMatrix.map((row, i) => row[n]! / augmentedMatrix[i]![i]!);
 }
 
-interface Fitted {
+export interface Fitted {
   predict: (protocol: SnapshotProtocol) => number;
   beta: number[];
   catAdj: Map<string, number>;
@@ -786,8 +811,42 @@ export function stepText(step: FarmStep): string {
   return s;
 }
 
+/** The watchlist's exclusion reason for a pre-token row, in the universe counter's own precedence. */
+function setAsideReason(protocol: SnapshotProtocol): string {
+  if (EXCLUDED_CATEGORIES.has(protocol.category ?? '')) return `category set aside by the watchlist rule: ${protocol.category}`;
+  if (WRAPPED_WORD.test(protocol.name)) return 'name marks a wrapped or staked product';
+  if (VERSIONED.test(protocol.name)) return 'name ends in a version marker';
+  return 'name starts with an exchange name';
+}
+
+/**
+ * Every pre-token protocol the watchlist rules set aside, priced with the same fit, odds and bands as
+ * the board. These rows are coverage, not ranking: the reason names the rule that kept them off it.
+ */
+export function setAsideRows(snapshot: Snapshot, finalFit: Fitted, odds: Map<string, { odds: number }>, bands: { q25: number; q75: number }): SetAsideRow[] {
+  return snapshot.protocols.filter((protocol) => isPreToken(protocol) && !isRankable(protocol)).map((protocol) => {
+    const fdv = Math.max(1, Math.round(finalFit.predict(protocol) * DILUTION));
+    const o = odds.get(protocol.category ?? 'none')?.odds ?? 0.5;
+    return {
+      slug: protocol.slug,
+      name: protocol.name,
+      category: protocol.category,
+      chains: protocol.chains,
+      tvl_usd: protocol.tvl_usd,
+      change_7d: protocol.change_7d,
+      age_days: ageDays(snapshot.as_of, protocol.listed_at),
+      implied_fdv_usd: fdv,
+      token_odds: o,
+      ev_usd: Math.max(1, Math.round(fdv * o)),
+      band_p25_usd: Math.max(1, Math.round(fdv * Math.exp(bands.q25))),
+      band_p75_usd: Math.max(1, Math.round(fdv * Math.exp(bands.q75))),
+      reason: setAsideReason(protocol),
+    };
+  });
+}
+
 /** The protocols the board ranks, strongest expected value first, with ranks 1..n. */
-export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
+export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData; setaside: SetAsideRow[] } {
   const { finalFit, ablation, odds, brier, bands, huber_vs_ols, five_fold_cv, wf_ci, recalibrator } = fitAll(snapshot);
   const chosen = new Map<string, SnapshotProtocol>();
   const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
@@ -832,6 +891,8 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     },
     farm_steps: farmSteps(s.p, s.age, s.fdv, s.ev, s.odds).map(stepText),
   }));
+
+  const setaside = setAsideRows(snapshot, finalFit, odds, bands).sort((a, b) => b.ev_usd - a.ev_usd || b.implied_fdv_usd - a.implied_fdv_usd || (a.slug < b.slug ? -1 : 1));
 
   const compSet = new Set(comps(snapshot).map((p) => p.slug));
   let otherListed = 0, outCategory = 0, outWrapped = 0, outVersioned = 0, outExchange = 0;
@@ -908,7 +969,7 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       .slice(0, 32)
       .map((p) => [p.slug, p.name, p.category, p.tvl_usd, p.mcap_usd, Math.round((p.mcap_usd! / p.tvl_usd) * 1000) / 1000]),
   };
-  return { board, radar };
+  return { board, radar, setaside };
 }
 
 /** Why a board is not one the gate will take, or null. */
