@@ -170,10 +170,17 @@ function coverMarkdown(radar: RadarData, snapshot: Snapshot, board: BoardRow[], 
     '## Where to look',
     '',
     "- Criterion 1 coverage: this file's accounting, the board screenshots and rows in data.js.",
-    '- Criterion 2 model: "The value model" above and lib/model.ts fitStage.',
+    '- Criterion 2 model: "The value model" above, lib/model.ts fitStage and 4-model.png, which shows the MODEL & TESTS tab with the held-out test verdicts rendered live from the fit data.',
     '- Criterion 3 farm plans: dashboard/app.js farmSteps and any detail screenshot.',
     '- Criterion 4 the page: app.js board/detail/filter code and screenshots.',
     '- Criterion 5 craft: app.css.',
+    '',
+    '## The four screenshots',
+    '',
+    '- 1-board.png: coverage + ranking + accounting.',
+    '- 2-detail.png: value bridge + farm plan per protocol.',
+    '- 3-filtered.png: set-aside protocols priced with reasons.',
+    '- 4-model.png: held-out testing: kept/dropped terms with numbers.',
   ];
   return `${lines.join('\n')}\n`;
 }
