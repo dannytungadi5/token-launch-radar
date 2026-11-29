@@ -93,6 +93,30 @@
       "Deposit $" + capital + " of USDC into " + name + " on " + chain + " and keep the position open.";
   }
 
+  var GAS = {
+    ethereum: 3.00, arbitrum: 0.08, optimism: 0.08, base: 0.08,
+    solana: 0.01, bsc: 0.05, polygon: 0.02, avax: 0.10,
+    bitcoin: 1.50, "default": 0.50
+  };
+  var GAS_LABEL = "typical gas estimates";
+
+  function clamp(n, lo, hi) { return Math.max(lo, Math.min(hi, n)); }
+
+  function usd(n) { return "$" + Math.round(n).toLocaleString("en-US"); }
+
+  function gasUsd(n) { return "$" + n.toFixed(2); }
+
+  function gasFor(chain) {
+    var c = (chain || "").toLowerCase();
+    return c.indexOf("ethereum") >= 0 ? GAS.ethereum :
+      /(arbitrum|optimism|base)/.test(c) ? GAS.base :
+      c.indexOf("solana") >= 0 ? GAS.solana :
+      /(bsc|binance|bnb)/.test(c) ? GAS.bsc :
+      c.indexOf("polygon") >= 0 ? GAS.polygon :
+      /(avax|avalanche)/.test(c) ? GAS.avax :
+      c.indexOf("bitcoin") >= 0 ? GAS.bitcoin : GAS["default"];
+  }
+
   function setAsideReasonCategory(reason) {
     var m = String(reason || "").match(/watchlist rule:\s*(.+)$/);
     return m ? m[1] : "";
@@ -262,6 +286,135 @@
     });
   }
 
+  function dec(n, d) {
+    return null == n || !isFinite(Number(n)) ? "-" : Number(n).toFixed(d);
+  }
+
+  function signed(n, d) {
+    return null == n || !isFinite(Number(n)) ? "-" : (Number(n) >= 0 ? "+" : "") + dec(n, d);
+  }
+
+  function oddsBaseRate() {
+    var listed = 0, total = 0;
+    (R.odds_by_category || []).forEach(function(o) {
+      listed += Number(o.listed) || 0;
+      total += Number(o.total) || 0;
+    });
+    return total ? listed / total : null;
+  }
+
+  function fitCoef(names) {
+    var f = R.fit || {};
+    for (var i = 0; i < names.length; i++) {
+      if ("number" == typeof f[names[i]] && isFinite(f[names[i]])) return f[names[i]];
+    }
+    return null;
+  }
+
+  function bridgeLine(name, formula, result) {
+    return '<div class="formula"><b>' + esc(name) + "</b> &mdash; " + formula + ' &rarr; <b>' + esc(result) + "</b></div>";
+  }
+
+  function renderValueBridge(isSA, row, cat, tvl, chg, age, fdv, odds, ev) {
+    var f = R.fit || {},
+        dilution = Number(f.dilution),
+        ltvl = Math.log(Math.max(1, Number(tvl) || 0)),
+        finalStage = (f.ablation || []).filter(function(a) { return "kept (final)" === a.status; })[0] || {},
+        label = String(finalStage.label || ""),
+        growthB = fitCoef(["growth_b", "growth_coef", "coef_growth"]),
+        ageB = fitCoef(["age_b", "age_coef", "coef_age"]),
+        usesGrowth = /growth|age/i.test(label) && null !== growthB && null !== ageB,
+        catApplied = /categor/i.test(label),
+        shrink = (label.match(/shrink(?:age)?\s+(\d+(?:\.\d+)?)/i) || [])[1],
+        fittedLn = Number(f.curve_a) + Number(f.curve_b) * ltvl,
+        blendedLn = fittedLn,
+        residualShown = false,
+        h = '<h3>Value bridge - this row through the fitted curve</h3>';
+
+    if (!isFinite(fittedLn)) return h + '<div class="sub">no finite curve coefficients in the fit</div>';
+
+    h += bridgeLine("ln(TVL)", "ln(max(1, " + usd(tvl) + ")) = " + dec(ltvl, 4), dec(ltvl, 4));
+    h += bridgeLine("fitted ln value", f.curve_a + " + " + f.curve_b + " x " + dec(ltvl, 4) + " = " + dec(fittedLn, 4), dec(fittedLn, 4));
+
+    if (usesGrowth) {
+      var g = clamp(null == chg ? 0 : Number(chg), -60, 120) / 100,
+          a = Math.log(Math.max(1, null == age ? 365 : Number(age))),
+          contribution = growthB * g + ageB * a;
+      fittedLn += contribution;
+      blendedLn = fittedLn;
+      h += bridgeLine("growth & age", "clamp(" + (null == chg ? 0 : chg) + ", -60, 120)/100 x " + growthB + " + ln(" + (null == age ? 365 : age) + ") x " + ageB + " = " + signed(contribution, 4), dec(fittedLn, 4));
+    }
+
+    if (catApplied && shrink && fdv > 0 && dilution > 0) {
+      var residual = Math.log(Math.max(1, Number(fdv)) / dilution) - fittedLn;
+      if (isFinite(residual)) {
+        blendedLn = fittedLn + residual;
+        residualShown = true;
+        h += bridgeLine("category blend", "shrinkage " + shrink + "; residual = ln(" + usd(fdv) + " / " + dilution + ") - " + dec(fittedLn, 4) + " = " + signed(residual, 4) + "; blended ln = " + dec(fittedLn, 4) + " + " + signed(residual, 4), dec(blendedLn, 4));
+      }
+    }
+
+    h += bridgeLine("FDV", residualShown ? "exp(" + dec(blendedLn, 4) + ") x " + dilution + " = " + usd(fdv) + " (row FDV, whole dollars)" : "row FDV field = " + usd(fdv), money(fdv));
+
+    var rec = (R.odds_by_category || []).filter(function(o) { return (o.category || "none") === (cat || "none"); })[0],
+        base = oddsBaseRate(),
+        oddsFormula = "row odds " + dec(odds, 6);
+    if (rec && null !== base && Number(rec.total) > 0) {
+      oddsFormula = "(" + rec.listed + " listed + " + dec(base, 4) + " base x 5) / (" + rec.total + " + 5) = " + rec.odds + "; row odds " + dec(odds, 6);
+    }
+    h += bridgeLine("token odds", oddsFormula, dec(odds, 6) + " (" + Math.round(100 * odds) + "%)");
+    h += bridgeLine("EV", usd(fdv) + " x " + dec(odds, 6) + " = " + usd(Number(fdv) * Number(odds)), usd(ev));
+
+    if (!usesGrowth) h += '<div class="sub">No growth or age term is applied: the final kept stage is "' + esc(label || "unknown") + '" and the fit exposes no growth/age coefficients.</div>';
+    h += '<div class="sub"><b>EV = ' + usd(ev) + "</b> - the value the board ranks on.</div>";
+    return h;
+  }
+
+  function renderRankRationale(isSA, row, ev) {
+    var h = '<h3>Rank rationale</h3>';
+    if (isSA) {
+      var above = 0;
+      R.rows.forEach(function(x) { Number(x[I.ev]) > Number(ev) && above++; });
+      return h + '<div class="sub">set aside - would rank #' + (above + 1) + " by EV among board rows</div>";
+    }
+    var i = R.rows.indexOf(row);
+    if (i < 0) i = Number(row[I.rank]) - 1;
+    var up = R.rows[i - 1], down = R.rows[i + 1];
+    return h + '<div class="sub">#' + (i + 1) + " of " + R.rows.length + " by expected value; next above " + (up ? usd(up[I.ev]) : "none (top of board)") + ", next below " + (down ? usd(down[I.ev]) : "none (bottom of board)") + "</div>";
+  }
+
+  function renderNearestLiveComps(cat, tvl) {
+    var lt = Math.log(Math.max(1, Number(tvl) || 0)),
+        liveH = R.live_header || [],
+        vi = liveH.indexOf("mcap") >= 0 ? liveH.indexOf("mcap") : liveH.indexOf("fdv") >= 0 ? liveH.indexOf("fdv") : 4,
+        ri = liveH.indexOf("mcap_tvl") >= 0 ? liveH.indexOf("mcap_tvl") : liveH.indexOf("ratio") >= 0 ? liveH.indexOf("ratio") : 5,
+        vlabel = liveH.indexOf("fdv") >= 0 && liveH.indexOf("mcap") < 0 ? "FDV" : "MCap",
+        picks = (R.live || []).map(function(l, i) {
+          return {
+            l: l,
+            i: i,
+            same: (l[2] || "none") === (cat || "none"),
+            d: Math.abs(Math.log(Math.max(1, Number(l[3]) || 0)) - lt)
+          };
+        }).sort(function(a, b) {
+          return (a.same ? 0 : 1) - (b.same ? 0 : 1) || a.d - b.d || a.i - b.i;
+        }).slice(0, 4),
+        h = '<h3>Nearest live comps</h3><table><thead><tr><th>Name</th><th class="num">TVL</th><th class="num">' + vlabel + '</th><th class="num">' + vlabel + "/TVL</th></tr></thead><tbody>";
+
+    picks.forEach(function(p) {
+      var l = p.l;
+      h += '<tr><td><div class="name">' + esc(l[1]) + (p.same ? ' <span class="pill">same category</span>' : "") + '</div><div class="slug">' + esc(l[0]) + " - " + esc(l[2] || "none") + '</div></td><td class="num">' + money(l[3]) + '</td><td class="num">' + money(l[vi]) + '</td><td class="num">' + (null == l[ri] ? "-" : l[ri]) + "</td></tr>";
+    });
+
+    h += '</tbody></table><div class="sub">the curve is fitted on these and the other live comparables</div>';
+    return h;
+  }
+
+  function renderBandExplainer(fdv) {
+    var f = R.fit || {};
+    return '<h3>Band explainer</h3><div class="sub">P25-P75 ' + money(Number(fdv) * Math.exp(Number(f.band_q25))) + "-" + money(Number(fdv) * Math.exp(Number(f.band_q75))) + " from leave-one-out residual quantiles (q25 " + f.band_q25 + ", q75 " + f.band_q75 + " from fit); odds are the category record shrunk toward the base rate.</div>";
+  }
+
   function renderDetail(slug) {
     var isSA = state.detailKind === "setaside";
     var r = R.rows.filter(function(x) { return x[I.slug] === slug; })[0];
@@ -288,45 +441,64 @@
     if (isSA) h += '<div class="verdict neg">Set aside from the board by the watchlist rules - figures are indicative only.</div>';
     h += '<div class="strip"><div class="cell"><span class="k">TVL</span><span class="v">' + money(tvl) + '</span></div><span class="op">&rarr;</span><div class="cell"><span class="k">curve+blend, x' + R.fit.dilution + ' dilution</span><span class="v">FDV ' + money(fdv) + '</span></div><span class="op">&plusmn;</span><div class="cell"><span class="k">band P25-P75</span><span class="v band">' + money(lo25) + " - " + money(hi75) + '</span></div><span class="op">&times;</span><div class="cell"><span class="k">token odds (' + esc(cat || "none") + ')</span><span class="v">' + Math.round(100 * odds) + '%</span></div><span class="op">=</span><div class="cell"><span class="k">expected value</span><span class="v hl">' + money(ev) + '</span></div></div><div class="sub">7d TVL change: <b class="' + (null == chg ? "" : chg >= 0 ? "pos" : "neg") + '">' + (null == chg ? "unknown" : (chg >= 0 ? "+" : "") + chg + "%") + "</b> - tracked for " + (null == age ? "an unknown time" : age + " days") + " with no token. The page recomputes FDV x odds = " + money(evCheck) + ', the value the board ranks on.</div>';
     if (isSA) h += '<div class="sub"><b>Reason:</b> ' + esc(sr[SA.reason]) + '</div>';
-    h += '<h3>Farm plan - derived from this row\'s category, chains, TVL and age</h3><ol class="steps">';
+    h += renderValueBridge(isSA, isSA ? sr : r, cat, tvl, chg, age, fdv, odds, ev);
+    h += renderRankRationale(isSA, isSA ? sr : r, ev);
+    h += renderNearestLiveComps(cat, tvl);
+    h += renderBandExplainer(fdv);
+    h += '<h3>Farm plan - derived from this row\'s category, chains, TVL and age</h3>';
 
     var chainList = (chains || "").split("|").filter(Boolean);
-    var order = ["solana", "base", "arbitrum", "optimism", "polygon", "avalanche", "monad", "binance", "bitcoin", "ethereum"];
     var best = chainList[0] || "its main chain";
-    var bs = order.length;
+    var gasUnit = chainList.length ? gasFor(best) : GAS["default"];
     chainList.forEach(function(c) {
-      var s = order.findIndex(function(o) { return c.toLowerCase().indexOf(o) >= 0; });
-      if (s >= 0 && s < bs) { best = c; bs = s; }
-    });
-    var capital = Math.max(250, Math.min(5000, Math.round(1e-5 * tvl)));
-    var hold = null == age ? 8 : age < 180 ? 12 : age < 365 ? 8 : 6;
-    var gas = (function(chain) {
-      var c = (chain || "").toLowerCase();
-      return c.indexOf("solana") >= 0 ? "under $0.10 a transaction" :
-        /(base|arbitrum|optimism|polygon|avalanche|monad)/.test(c) ? "about $0.05-$0.50 a transaction" :
-        /(binance|bsc)/.test(c) ? "about $0.10-$0.30 a transaction" :
-        c.indexOf("bitcoin") >= 0 ? "about $1-$5 a transaction" :
-        c.indexOf("ethereum") >= 0 ? "about $2-$15 a transaction, more at busy hours" :
-        "a few dollars of gas at most";
-    })(best);
-    var sharePer1k = Math.round(.05 * fdv * (1000 / (tvl + 1000)) * Math.min(1, 7 * hold / 84));
-    var costTotal = Math.round(.01 * capital + 12);
-    var steps = [
-      ["Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.", "under $3 of gas for the first transaction", "5 minutes"],
-      ["Fund the wallet on " + best + ", the cheapest chain " + name + " runs on.", "$" + capital + " of capital plus funding gas (" + gas + ")", "15 minutes"],
-      [actionFor(name, cat, capital, best), "the $" + capital + " position, " + gas, "15 minutes to set up"],
-      ["Make one qualifying action each week - a deposit, a borrow, a swap or a vote - so the wallet reads as a user and not a parked balance.", gas, "10 minutes a week"],
-      ["Hold the position for about " + hold + " weeks so the activity shows in more than one snapshot of the protocol's users.", "the $" + capital + " stays in the position", hold + " weeks"],
-      ["Follow the protocol's own announcements for a points or rewards program and register the wallet if one opens; this category lists a token about " + Math.round(100 * odds) + "% of the time on the snapshot's record.", "no fee to register, and never pay to claim", "10 minutes a week"],
-      ["If a token launches: FDV about " + money(fdv) + ", and a 5% community allocation shared pro-rata comes to about $" + sharePer1k.toLocaleString("en-US") + " gross per $1,000 of qualifying position. Weighted by the " + Math.round(100 * odds) + "% listing odds that is about $" + Math.round(sharePer1k * odds).toLocaleString("en-US") + " expected, against about $" + costTotal + " of costs.", "about $" + costTotal + " of gas and spread over " + hold + " weeks", "claim day"],
-      ["Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it cleanly, and claim only from the link the protocol itself publishes.", "nothing but the log", "5 minutes"]
-    ];
-    steps.forEach(function(s) {
-      h += "<li><div>" + esc(s[0]) + '</div><div class="cost">Cost: ' + esc(s[1]) + '</div><div class="time">' + esc(s[2]) + "</div></li>";
+      var g = gasFor(c);
+      if (g < gasUnit) { gasUnit = g; best = c; }
     });
 
-    var net1k = Math.round(sharePer1k * odds - costTotal);
-    h += '</ol><div class="verdict">Net verdict per $1,000 of qualifying position: $' + Math.round(sharePer1k).toLocaleString("en-US") + " gross if a token launches, $" + Math.round(sharePer1k * odds).toLocaleString("en-US") + " weighted by the " + Math.round(100 * odds) + "% odds, minus about $" + costTotal + ' of costs = <b class="' + (net1k >= 0 ? "pos" : "neg") + '">' + (net1k >= 0 ? "+" : "") + "$" + net1k.toLocaleString("en-US") + " net</b>. " + (net1k >= 0 ? "A position here pays for itself on the snapshot's record." : "Thin at this size: the big caps dilute a fixed allocation, and the early rows below the floor are where $1,000 earns its share.") + "</div></div>";
+    var hold = null == age ? 8 : age < 180 ? 12 : age < 365 ? 8 : 6;
+    var bandRatio = hi75 / lo25;
+    var tightRatio = Math.exp(R.fit.band_q25 - R.fit.band_q10);
+    var wideRatio = Math.exp(R.fit.band_q90 - R.fit.band_q10);
+    var tightness = clamp((Math.log(wideRatio) - Math.log(bandRatio)) / (Math.log(wideRatio) - Math.log(tightRatio)), 0, 1);
+    var size = clamp(Math.round((500 + 4500 * tightness) / 250) * 250, 500, 5000);
+    var wallets = clamp(Math.round(tvl / 50000), 5000, 500000);
+    var community = .05 * fdv;
+    var gross = community / wallets;
+    var weighted = gross * odds;
+
+    h += '<div class="sub">Sizing rule: $1,000 base, log-scaled by this row\'s P75/P25 band width (' + bandRatio.toFixed(1) + "x; tight " + tightRatio.toFixed(1) + "x -&gt; up to $5,000, wide " + wideRatio.toFixed(0) + "x -&gt; down to $500), rounded to the nearest $250 = " + usd(size) + " position. Steps use " + esc(best) + " at " + gasUsd(gasUnit) + " " + GAS_LABEL + " per transaction; capital at risk is exposure, not a consumed cost.</div>";
+
+    var steps = [
+      ["Use a fresh wallet that holds only the funds you plan to farm, keep its seed phrase offline, and send one small test transfer on " + best + ".", 1, 5, 0],
+      ["Fund the wallet on " + best + ", the cheapest chain " + name + " runs on at " + gasUsd(gasUnit) + " " + GAS_LABEL + " per transaction, and keep " + usd(size) + " ready.", 1, 15, size],
+      [actionFor(name, cat, size, best), 2, 15, size],
+      ["Make one qualifying action each week on " + name + " - a deposit, a borrow, a swap or a vote along the step-3 route - so the wallet reads as a user and not a parked balance.", hold, 10 * hold, size],
+      ["Hold the position for about " + hold + " weeks so the activity shows in more than one snapshot of the protocol's users; check it weekly.", 0, 5 * hold, size],
+      ["Follow " + name + "'s own announcements for a points or rewards program and register the wallet if one opens; this category lists a token about " + Math.round(100 * odds) + "% of the time on the snapshot's record. Never pay to claim.", 0, 10, 0],
+      ["If a token launches, claim only from the link " + name + " publishes: FDV about " + money(fdv) + " (band " + money(lo25) + " - " + money(hi75) + "), and this wallet's " + usd(gross) + " gross share is " + usd(weighted) + " once weighted by the " + Math.round(100 * odds) + "% odds.", 1, 15, 0],
+      ["Write the wallet, the dates and every transaction in a farm log so you can repeat or unwind the " + usd(size) + " position from that record.", 1, 5, 0]
+    ];
+
+    h += '<ol class="steps">';
+    steps.forEach(function(s) {
+      h += "<li><div>" + esc(s[0]) + '</div><div class="cost">Cost: ' + esc(usd(s[3]) + " capital at risk + " + gasUsd(s[1] * gasUnit) + " gas (" + s[1] + " x " + gasUsd(gasUnit) + " on " + best + ")") + '</div><div class="time">' + s[2] + " min</div></li>";
+    });
+
+    var gasTx = steps.reduce(function(a, s) { return a + s[1]; }, 0);
+    var totalMinutes = steps.reduce(function(a, s) { return a + s[2]; }, 0);
+    var gasTotal = gasTx * gasUnit;
+    var spread = 10;
+    var totalCosts = spread + gasTotal;
+    var hours = totalMinutes / 60;
+
+    function netCell(v) {
+      var n = v - totalCosts;
+      return '<b class="' + (n >= 0 ? "pos" : "neg") + '">' + (n >= 0 ? "+" : "-") + gasUsd(Math.abs(n)) + " / " + (n >= 0 ? "+" : "-") + gasUsd(Math.abs(n / hours)) + "/hr</b>";
+    }
+
+    var w25 = .05 * lo25 / wallets * odds;
+    var w75 = .05 * hi75 / wallets * odds;
+    h += '</ol><div class="formula">Expected gross: ' + usd(fdv) + " FDV x 5% = " + usd(community) + " community allocation / " + wallets.toLocaleString("en-US") + " eligible wallets (clamp(round(" + usd(tvl) + " / 50,000), 5,000, 500,000)) = " + usd(gross) + " gross per wallet; x " + Math.round(100 * odds) + "% odds = " + usd(weighted) + ' weighted.</div><div class="verdict ' + (weighted >= totalCosts ? "pos" : "neg") + '">Net verdict per $1,000 of qualifying position - P25 ' + netCell(w25) + " | centre " + netCell(weighted) + " | P75 " + netCell(w75) + ". Costs counted once: " + gasUsd(totalCosts) + " = $10.00 spread (1% of the $1,000 reference) + " + gasUsd(gasTotal) + " gas (" + gasTx + " x " + gasUsd(gasUnit) + " on " + esc(best) + ", " + GAS_LABEL + ") over " + hours.toFixed(1) + " hours / " + totalMinutes + " minutes. Band ends reuse this row's P25-P75 FDV at the same wallet count and odds. " + (weighted >= totalCosts ? "A position here pays for itself on the snapshot's record." : "Thin at this size: the big caps dilute a fixed allocation, and the early rows below the floor are where $1,000 earns its share.") + "</div></div>";
 
     view.innerHTML = h;
     view.querySelector(".back").onclick = function() { state.detail = null; render(); };
