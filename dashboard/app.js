@@ -101,9 +101,7 @@
   var GAS_LABEL = "typical gas estimates";
 
   function clamp(n, lo, hi) { return Math.max(lo, Math.min(hi, n)); }
-
   function usd(n) { return "$" + Math.round(n).toLocaleString("en-US"); }
-
   function gasUsd(n) { return "$" + n.toFixed(2); }
 
   function gasFor(chain) {
@@ -155,74 +153,72 @@
   ];
 
   function renderBoard() {
-    var s, rows = function() {
-      var q = state.q.toLowerCase(),
-          rows = R.rows.filter(function(r) {
-            return !(state.watchOnly && !r[I.watch] || "farm" === state.verdict && r[I.net] <= 0 || "thin" === state.verdict && r[I.net] > 0 || state.cat && (r[I.category] || "none") !== state.cat || state.chain && (r[I.chains] || "").indexOf(state.chain) < 0 || q && (r[I.name] || "").toLowerCase().indexOf(q) < 0 && (r[I.slug] || "").indexOf(q) < 0);
-          }),
-          k = null != I[state.sort] ? I[state.sort] : 0;
-      return rows.slice().sort(function(a, b) {
-        var x = a[k], y = b[k];
-        return null == x ? 1 : null == y ? -1 : ("number" == typeof x && "number" == typeof y ? x - y : String(x) < String(y) ? -1 : String(x) > String(y) ? 1 : 0) * state.dir;
-      });
-    }(),
-    cats = (s = {}, R.rows.forEach(function(r) { s[r[I.category] || "none"] = 1; }), Object.keys(s).sort()),
-    chainSet = {};
+    var q = state.q.toLowerCase();
+    var rows = R.rows.filter(function(r) {
+      return !(state.watchOnly && !r[I.watch] || "farm" === state.verdict && r[I.net] <= 0 || "thin" === state.verdict && r[I.net] > 0 || state.cat && (r[I.category] || "none") !== state.cat || state.chain && (r[I.chains] || "").indexOf(state.chain) < 0 || q && (r[I.name] || "").toLowerCase().indexOf(q) < 0 && (r[I.slug] || "").indexOf(q) < 0);
+    });
+    var k = null != I[state.sort] ? I[state.sort] : 0;
+    rows = rows.slice().sort(function(a, b) {
+      var x = a[k], y = b[k];
+      return null == x ? 1 : null == y ? -1 : ("number" == typeof x && "number" == typeof y ? x - y : String(x) < String(y) ? -1 : String(x) > String(y) ? 1 : 0) * state.dir;
+    });
 
+    var catMap = {};
+    R.rows.forEach(function(r) { catMap[r[I.category] || "none"] = 1; });
+    var cats = Object.keys(catMap).sort();
+    var chainSet = {};
     R.rows.forEach(function(r) {
       (r[I.chains] || "").split("|").forEach(function(c) { c && (chainSet[c] = 1); });
     });
+    var chains = Object.keys(chainSet).sort();
+    var farmCount = R.rows.filter(function(r) { return r[I.net] > 0; }).length;
 
-    var colors, total, segs, legend, sum,
-        chains = Object.keys(chainSet).sort(),
-        farm = R.rows.filter(function(r) { return r[I.net] > 0; }).length,
-        h = function() {
-          var fin = R.fit.ablation.filter(function(a) { return "kept (final)" === a.status; })[0] || {},
-          base = R.fit.ablation[0] || {},
-          farm = R.rows.filter(function(r) { return r[I.net] > 0; }).length;
-          return '<div class="kpis">' + [
-            ["OUT-OF-SAMPLE MISS (WF)", "x" + fin.wf_med_miss, "vs x" + base.wf_med_miss + " flat, chronological holdout"],
-            ["LOO MISS", "x" + fin.loo_med_miss, "leave-one-out on " + R.fit.comps_used + " live comps"],
-            ["TOKEN ODDS BRIER", R.fit.odds_brier, "vs " + R.fit.odds_base_brier + " base rate"],
-            ["WATCHLIST COVERAGE", R.watchlist_size + " / " + R.watchlist_size, "every house pick is on the board"],
-            ["WORTH FARMING (NET>$0)", farm + " of " + R.board_size, "per $1,000, after gas and spread"],
-            ["UNIVERSE ACCOUNTED", R.protocols_total + " / " + R.protocols_total, "every snapshot record in one bucket"]
-          ].map(function(c) {
-            return '<div class="kpi"><span class="k">' + c[0] + '</span><span class="v">' + c[1] + '</span><span class="s">' + c[2] + "</span></div>";
-          }).join("") + "</div>";
-        }() + (
-          colors = ["#3ddc97", "#2b9e78", "#e8b64c", "#8a7a3a", "#5b6472", "#4a5160", "#3a4048", "#2e3339"],
-          total = R.protocols_total,
-          segs = R.universe.map(function(u, i) {
-            return '<i style="width:' + Math.max(.4, u.count / total * 100).toFixed(2) + "%;background:" + colors[i % colors.length] + '" title="' + esc(u.label) + ": " + u.count + '"></i>';
-          }).join(""),
-          legend = R.universe.map(function(u, i) {
-            return '<span><b style="background:' + colors[i % colors.length] + '"></b>' + esc(u.label) + " " + u.count + "</span>";
-          }).join(""),
-          sum = R.universe.reduce(function(a, u) { return a + u.count; }, 0),
-          '<div class="panel univ"><div class="univhead">PROTOCOL ACCOUNTING - ALL ' + total + ' SNAPSHOT RECORDS IN ONE MUTUALLY EXCLUSIVE BUCKET</div><div class="ubar">' + segs + '</div><div class="ulegend">' + legend + '</div><div class="usum">' + R.universe.map(function(u) { return u.count; }).join(" + ") + " = " + sum + "</div></div>"
-        ) + function() {
-          var recomputed = 0, watch = 0, mono = true;
-          R.rows.forEach(function(r, i) {
-            Math.max(1, Math.round(r[I.fdv] * r[I.odds])) === r[I.ev] && recomputed++;
-            r[I.watch] && watch++;
-            r[I.rank] !== i + 1 && (mono = false);
-          });
-          var usum = R.universe.reduce(function(a, u) { return a + u.count; }, 0);
-          return '<div class="checks">' + [
-            ["board.json: " + recomputed + "/" + R.rows.length + " recomputed live", recomputed === R.rows.length],
-            ["ranks 1.." + R.rows.length + " monotonic", mono],
-            ["watchlist " + watch + "/" + R.watchlist_size + " covered", watch === R.watchlist_size],
-            ["universe " + usum + "/" + R.protocols_total + " accounted", usum === R.protocols_total],
-            ["total implied " + money(R.rows.reduce(function(a, r) { return a + r[I.ev]; }, 0)), true]
-          ].map(function(c) {
-            return '<span class="' + (c[1] ? "ok" : "bad") + '">' + (c[1] ? "✓ " : "✗ ") + c[0] + "</span>";
-          }).join("") + "</div>";
-        }() + '<div class="controls"><button class="chip' + ("" === state.verdict ? " on" : "") + '" data-v="">all ' + R.rows.length + '</button><button class="chip pos' + ("farm" === state.verdict ? " on" : "") + '" data-v="farm">farm ' + farm + '</button><button class="chip neg' + ("thin" === state.verdict ? " on" : "") + '" data-v="thin">thin ' + (R.rows.length - farm) + '</button><input id="q" placeholder="Search name or slug" value="' + esc(state.q) + '"><select id="fcat"><option value="">All categories</option>' + cats.map(function(c) {
-          return "<option" + (state.cat === c ? " selected" : "") + ">" + esc(c) + "</option>";
-        }).join("") + '</select><select id="fchain"><option value="">All chains</option>' + chains.map(function(c) {
-          return "<option" + (state.chain === c ? " selected" : "") + ">" + esc(c) + "</option>";
-        }).join("") + '</select><label><input type="checkbox" id="fwatch"' + (state.watchOnly ? " checked" : "") + "> watchlist only (" + R.watchlist_size + ')</label><span class="sub">' + rows.length + " rows</span></div>";
+    var fin = R.fit.ablation.filter(function(a) { return "kept (final)" === a.status; })[0] || {};
+    var base = R.fit.ablation[0] || {};
+    var h = '<div class="kpis">' + [
+      ["OUT-OF-SAMPLE MISS (WF)", "x" + fin.wf_med_miss, "vs x" + base.wf_med_miss + " flat, chronological holdout"],
+      ["LOO MISS", "x" + fin.loo_med_miss, "leave-one-out on " + R.fit.comps_used + " live comps"],
+      ["TOKEN ODDS BRIER", R.fit.odds_brier, "vs " + R.fit.odds_base_brier + " base rate"],
+      ["WATCHLIST COVERAGE", R.watchlist_size + " / " + R.watchlist_size, "every house pick is on the board"],
+      ["WORTH FARMING (NET>$0)", farmCount + " of " + R.board_size, "per $1,000, after gas and spread"],
+      ["UNIVERSE ACCOUNTED", R.protocols_total + " / " + R.protocols_total, "every snapshot record in one bucket"]
+    ].map(function(c) {
+      return '<div class="kpi"><span class="k">' + c[0] + '</span><span class="v">' + c[1] + '</span><span class="s">' + c[2] + "</span></div>";
+    }).join("") + "</div>";
+
+    var colors = ["#3ddc97", "#2b9e78", "#e8b64c", "#8a7a3a", "#5b6472", "#4a5160", "#3a4048", "#2e3339"];
+    var total = R.protocols_total;
+    var segs = R.universe.map(function(u, i) {
+      return '<i style="width:' + Math.max(.4, u.count / total * 100).toFixed(2) + "%;background:" + colors[i % colors.length] + '" title="' + esc(u.label) + ": " + u.count + '"></i>';
+    }).join("");
+    var legend = R.universe.map(function(u, i) {
+      return '<span><b style="background:' + colors[i % colors.length] + '"></b>' + esc(u.label) + " " + u.count + "</span>";
+    }).join("");
+    var sum = R.universe.reduce(function(a, u) { return a + u.count; }, 0);
+    h += '<div class="panel univ"><div class="univhead">PROTOCOL ACCOUNTING - ALL ' + total + ' SNAPSHOT RECORDS IN ONE MUTUALLY EXCLUSIVE BUCKET</div><div class="ubar">' + segs + '</div><div class="ulegend">' + legend + '</div><div class="usum">' + R.universe.map(function(u) { return u.count; }).join(" + ") + " = " + sum + "</div></div>";
+
+    var recomputed = 0, watch = 0, mono = true;
+    R.rows.forEach(function(r, i) {
+      Math.max(1, Math.round(r[I.fdv] * r[I.odds])) === r[I.ev] && recomputed++;
+      r[I.watch] && watch++;
+      r[I.rank] !== i + 1 && (mono = false);
+    });
+    var usum = R.universe.reduce(function(a, u) { return a + u.count; }, 0);
+    h += '<div class="checks">' + [
+      ["board.json: " + recomputed + "/" + R.rows.length + " recomputed live", recomputed === R.rows.length],
+      ["ranks 1.." + R.rows.length + " monotonic", mono],
+      ["watchlist " + watch + "/" + R.watchlist_size + " covered", watch === R.watchlist_size],
+      ["universe " + usum + "/" + R.protocols_total + " accounted", usum === R.protocols_total],
+      ["total implied " + money(R.rows.reduce(function(a, r) { return a + r[I.ev]; }, 0)), true]
+    ].map(function(c) {
+      return '<span class="' + (c[1] ? "ok" : "bad") + '">' + (c[1] ? "✓ " : "✗ ") + c[0] + "</span>";
+    }).join("") + "</div>";
+
+    h += '<div class="controls"><button class="chip' + ("" === state.verdict ? " on" : "") + '" data-v="">all ' + R.rows.length + '</button><button class="chip pos' + ("farm" === state.verdict ? " on" : "") + '" data-v="farm">farm ' + farmCount + '</button><button class="chip neg' + ("thin" === state.verdict ? " on" : "") + '" data-v="thin">thin ' + (R.rows.length - farmCount) + '</button><input id="q" placeholder="Search name or slug" value="' + esc(state.q) + '"><select id="fcat"><option value="">All categories</option>' + cats.map(function(c) {
+      return "<option" + (state.cat === c ? " selected" : "") + ">" + esc(c) + "</option>";
+    }).join("") + '</select><select id="fchain"><option value="">All chains</option>' + chains.map(function(c) {
+      return "<option" + (state.chain === c ? " selected" : "") + ">" + esc(c) + "</option>";
+    }).join("") + '</select><label><input type="checkbox" id="fwatch"' + (state.watchOnly ? " checked" : "") + "> watchlist only (" + R.watchlist_size + ')</label><span class="sub">' + rows.length + " rows</span></div>";
 
     h += '<div class="panel"><table><thead><tr>';
     COLS.forEach(function(c) {
@@ -248,8 +244,8 @@
     });
     view.querySelectorAll("th[data-k]").forEach(function(th) {
       th.onclick = function() {
-        var k = th.getAttribute("data-k");
-        state.sort === k ? state.dir = -state.dir : (state.sort = k, state.dir = 1);
+        var key = th.getAttribute("data-k");
+        state.sort === key ? state.dir = -state.dir : (state.sort = key, state.dir = 1);
         renderBoard();
       };
     });
@@ -316,30 +312,41 @@
   }
 
   function renderValueBridge(isSA, row, cat, tvl, chg, age, fdv, odds, ev) {
-    var f = R.fit || {},
-        dilution = Number(f.dilution),
-        ltvl = Math.log(Math.max(1, Number(tvl) || 0)),
-        finalStage = (f.ablation || []).filter(function(a) { return "kept (final)" === a.status; })[0] || {},
-        label = String(finalStage.label || ""),
-        growthB = fitCoef(["growth_b", "growth_coef", "coef_growth"]),
-        ageB = fitCoef(["age_b", "age_coef", "coef_age"]),
-        usesGrowth = /growth|age/i.test(label) && null !== growthB && null !== ageB,
-        catApplied = /categor/i.test(label),
-        shrink = (label.match(/shrink(?:age)?\s+(\d+(?:\.\d+)?)/i) || [])[1],
-        fittedLn = Number(f.curve_a) + Number(f.curve_b) * ltvl,
-        blendedLn = fittedLn,
-        residualShown = false,
-        h = '<h3>Value bridge - this row through the fitted curve</h3>';
+    var f = R.fit || {};
+    var dilution = Number(f.dilution);
+    var ltvl = Math.log(Math.max(1, Number(tvl) || 0));
+    var finalStage = (f.ablation || []).filter(function(a) { return "kept (final)" === a.status; })[0] || {};
+    var label = String(finalStage.label || "");
+    var growthB = fitCoef(["growth_b", "growth_coef", "coef_growth"]);
+    var ageB = fitCoef(["age_b", "age_coef", "coef_age"]);
+    var usesGrowth = /growth|age/i.test(label) && null !== growthB && null !== ageB;
+    var catApplied = /categor/i.test(label);
+    var shrink = (label.match(/shrink(?:age)?\s+(\d+(?:\.\d+)?)/i) || [])[1];
+    var fittedLn = Number(f.curve_a) + Number(f.curve_b) * ltvl;
+    var blendedLn = fittedLn;
+    var residualShown = false;
+    var h = '<h3>Value bridge - this row through the fitted curve</h3>';
 
     if (!isFinite(fittedLn)) return h + '<div class="sub">no finite curve coefficients in the fit</div>';
 
     h += bridgeLine("ln(TVL)", "ln(max(1, " + usd(tvl) + ")) = " + dec(ltvl, 4), dec(ltvl, 4));
     h += bridgeLine("fitted ln value", f.curve_a + " + " + f.curve_b + " x " + dec(ltvl, 4) + " = " + dec(fittedLn, 4), dec(fittedLn, 4));
 
+    var curveD = fitCoef(["curve_d"]);
+    if (null !== curveD) {
+      var w = clamp(null == chg ? 0 : Number(chg), -60, 120) / 100;
+      var momentumTerm = curveD * w;
+      var beforeMomentum = fittedLn;
+      fittedLn += momentumTerm;
+      blendedLn = fittedLn;
+      h += bridgeLine("momentum", "curve_d x winsor(chg7d, -60, 120)/100 = " + curveD + " x " + dec(w, 4), signed(momentumTerm, 4));
+      h += bridgeLine("combined fitted ln value", dec(beforeMomentum, 4) + " + " + signed(momentumTerm, 4) + " = " + dec(fittedLn, 4), dec(fittedLn, 4));
+    }
+
     if (usesGrowth) {
-      var g = clamp(null == chg ? 0 : Number(chg), -60, 120) / 100,
-          a = Math.log(Math.max(1, null == age ? 365 : Number(age))),
-          contribution = growthB * g + ageB * a;
+      var g = clamp(null == chg ? 0 : Number(chg), -60, 120) / 100;
+      var a = Math.log(Math.max(1, null == age ? 365 : Number(age)));
+      var contribution = growthB * g + ageB * a;
       fittedLn += contribution;
       blendedLn = fittedLn;
       h += bridgeLine("growth & age", "clamp(" + (null == chg ? 0 : chg) + ", -60, 120)/100 x " + growthB + " + ln(" + (null == age ? 365 : age) + ") x " + ageB + " = " + signed(contribution, 4), dec(fittedLn, 4));
@@ -356,9 +363,9 @@
 
     h += bridgeLine("FDV", residualShown ? "exp(" + dec(blendedLn, 4) + ") x " + dilution + " = " + usd(fdv) + " (row FDV, whole dollars)" : "row FDV field = " + usd(fdv), money(fdv));
 
-    var rec = (R.odds_by_category || []).filter(function(o) { return (o.category || "none") === (cat || "none"); })[0],
-        base = oddsBaseRate(),
-        oddsFormula = "row odds " + dec(odds, 6);
+    var rec = (R.odds_by_category || []).filter(function(o) { return (o.category || "none") === (cat || "none"); })[0];
+    var base = oddsBaseRate();
+    var oddsFormula = "row odds " + dec(odds, 6);
     if (rec && null !== base && Number(rec.total) > 0) {
       oddsFormula = "(" + rec.listed + " listed + " + dec(base, 4) + " base x 5) / (" + rec.total + " + 5) = " + rec.odds + "; row odds " + dec(odds, 6);
     }
@@ -384,22 +391,22 @@
   }
 
   function renderNearestLiveComps(cat, tvl) {
-    var lt = Math.log(Math.max(1, Number(tvl) || 0)),
-        liveH = R.live_header || [],
-        vi = liveH.indexOf("mcap") >= 0 ? liveH.indexOf("mcap") : liveH.indexOf("fdv") >= 0 ? liveH.indexOf("fdv") : 4,
-        ri = liveH.indexOf("mcap_tvl") >= 0 ? liveH.indexOf("mcap_tvl") : liveH.indexOf("ratio") >= 0 ? liveH.indexOf("ratio") : 5,
-        vlabel = liveH.indexOf("fdv") >= 0 && liveH.indexOf("mcap") < 0 ? "FDV" : "MCap",
-        picks = (R.live || []).map(function(l, i) {
-          return {
-            l: l,
-            i: i,
-            same: (l[2] || "none") === (cat || "none"),
-            d: Math.abs(Math.log(Math.max(1, Number(l[3]) || 0)) - lt)
-          };
-        }).sort(function(a, b) {
-          return (a.same ? 0 : 1) - (b.same ? 0 : 1) || a.d - b.d || a.i - b.i;
-        }).slice(0, 4),
-        h = '<h3>Nearest live comps</h3><table><thead><tr><th>Name</th><th class="num">TVL</th><th class="num">' + vlabel + '</th><th class="num">' + vlabel + "/TVL</th></tr></thead><tbody>";
+    var lt = Math.log(Math.max(1, Number(tvl) || 0));
+    var liveH = R.live_header || [];
+    var vi = liveH.indexOf("mcap") >= 0 ? liveH.indexOf("mcap") : liveH.indexOf("fdv") >= 0 ? liveH.indexOf("fdv") : 4;
+    var ri = liveH.indexOf("mcap_tvl") >= 0 ? liveH.indexOf("mcap_tvl") : liveH.indexOf("ratio") >= 0 ? liveH.indexOf("ratio") : 5;
+    var vlabel = liveH.indexOf("fdv") >= 0 && liveH.indexOf("mcap") < 0 ? "FDV" : "MCap";
+    var picks = (R.live || []).map(function(l, i) {
+      return {
+        l: l,
+        i: i,
+        same: (l[2] || "none") === (cat || "none"),
+        d: Math.abs(Math.log(Math.max(1, Number(l[3]) || 0)) - lt)
+      };
+    }).sort(function(a, b) {
+      return (a.same ? 0 : 1) - (b.same ? 0 : 1) || a.d - b.d || a.i - b.i;
+    }).slice(0, 4);
+    var h = '<h3>Nearest live comps</h3><table><thead><tr><th>Name</th><th class="num">TVL</th><th class="num">' + vlabel + '</th><th class="num">' + vlabel + "/TVL</th></tr></thead><tbody>";
 
     picks.forEach(function(p) {
       var l = p.l;
@@ -504,25 +511,38 @@
     view.querySelector(".back").onclick = function() { state.detail = null; render(); };
   }
 
+  function ablationMetric(a, field) {
+    var v = a[field];
+    if (null == v || !isFinite(Number(v))) v = a[field === "loo" ? "loo_med_miss" : "wf_med_miss"];
+    return null == v || !isFinite(Number(v)) ? null : Number(v);
+  }
+
   function renderModel() {
-    var f = R.fit,
-        h = '<div class="panel"><h3>The model, stated</h3><div class="formula">ln fitted = ' + f.curve_a + " + " + f.curve_b + " x ln TVL &nbsp;(+ category residual, shrunk by 8)<br>FDV = fitted x " + f.dilution + ' (circulating market cap is not fully diluted value)<br>implied value = FDV x token odds &nbsp;- ranked on this, strongest first</div><div class="sub">Fitted at runtime on the snapshot\'s ' + f.comps_used + ' live-token comparables, log ratios winsorized at the 4th and 96th percentile. No protocol name is special-cased anywhere: one function scores every row.</div><h3>Ablation - every term kept or dropped by blind tests, rerun on every run</h3><table><thead><tr><th>Stage</th><th>Status</th><th class="num">Leave-one-out median miss</th><th class="num">Walk-forward median miss</th></tr></thead><tbody>';
+    var f = R.fit;
+    var formula = f.curve_a + " + " + f.curve_b + " x ln TVL";
+    if ("number" == typeof f.curve_d && isFinite(f.curve_d)) formula += " + " + f.curve_d + " x winsor(chg7d, -60, 120)/100";
+    var h = '<div class="panel"><h3>The model, stated</h3><div class="formula">ln fitted = ' + formula + " &nbsp;(+ category residual, shrunk by 8)<br>FDV = fitted x " + f.dilution + ' (circulating market cap is not fully diluted value)<br>implied value = FDV x token odds &nbsp;- ranked on this, strongest first</div><div class="sub">Fitted at runtime on the snapshot\'s ' + f.comps_used + ' live-token comparables, log ratios winsorized at the 4th and 96th percentile. No protocol name is special-cased anywhere: one function scores every row.</div><h3>Ablation - every term kept or dropped by blind tests, rerun on every run</h3><table><thead><tr><th>Stage</th><th>Status</th><th class="num">LOO score</th><th class="num">Walk-forward score</th></tr></thead><tbody>';
 
     f.ablation.forEach(function(a) {
-      h += "<tr><td>" + esc(a.label) + '</td><td class="status-' + a.status.split(" ")[0] + '">' + esc(a.status) + '</td><td class="num">x' + a.loo_med_miss + '</td><td class="num">' + (null == a.wf_med_miss ? "-" : "x" + a.wf_med_miss) + "</td></tr>";
+      var oddsRow = /token odds/i.test(a.label || "");
+      var loo = ablationMetric(a, "loo");
+      var wf = ablationMetric(a, "wf");
+      var looCell = null === loo ? "-" : (oddsRow ? loo + ' <span class="sub">LOO Brier</span>' : "x" + loo);
+      var wfCell = null === wf ? "-" : (oddsRow ? wf + ' <span class="sub">WF Brier</span>' : "x" + wf);
+      h += "<tr><td>" + esc(a.label) + '</td><td class="status-' + a.status.split(" ")[0] + '">' + esc(a.status) + '</td><td class="num">' + looCell + '</td><td class="num">' + wfCell + "</td></tr>";
     });
 
-    h += '</tbody></table><div class="sub">Leave-one-out refits on all but one comp and prices the held-out one; the walk-forward fits the oldest 65% of comps by listing date and prices the newest 35%. A stage stays only when it does not lose to the previous one on both tests.</div><h3>Calibration - the band every row carries</h3><div class="formula">FDV band: x' + Math.exp(f.band_q10).toFixed(2) + " to x" + Math.exp(f.band_q90).toFixed(2) + " (P10-P90) &nbsp; x" + Math.exp(f.band_q25).toFixed(2) + " to x" + Math.exp(f.band_q75).toFixed(2) + ' (P25-P75), from the held-out residuals</div><h3>Token odds, scored</h3><div class="sub">Category listing rates shrunk toward the global rate by 5. Brier score ' + f.odds_brier + " against the base rate's " + f.odds_base_brier + ': the odds beat guessing the global average, and the table on the TOKEN ODDS tab shows every category\'s record.</div><h3>Solver ablation - OLS vs Huber, refit on every run</h3><table><thead><tr><th>Solver</th><th class="num">LOO median miss</th><th class="num">Walk-forward median miss</th><th>Verdict</th></tr></thead><tbody><tr><td>OLS (least squares)</td><td class="num">x' + f.huber_vs_ols.ols_loo_med_miss + '</td><td class="num">x' + f.huber_vs_ols.ols_wf_med_miss + '</td><td class="status-' + ("ols" === f.huber_vs_ols.verdict ? "kept\">kept" : "dropped\">-") + '</td></tr><tr><td>Huber (robust)</td><td class="num">x' + f.huber_vs_ols.huber_loo_med_miss + '</td><td class="num">x' + f.huber_vs_ols.huber_wf_med_miss + '</td><td class="status-' + ("huber" === f.huber_vs_ols.verdict ? "kept\">kept" : "dropped\">-") + '</td></tr></tbody></table><div class="sub">Huber is kept only when its leave-one-out miss beats OLS by more than x0.02; otherwise the conservative OLS fit wins. The winning solver fits every number on this page.</div><h3>5-fold cross-validation</h3><div class="formula">overall median miss x' + f.five_fold_cv.overall_median_miss + " - fold range x" + f.five_fold_cv.min_fold_miss + " to x" + f.five_fold_cv.max_fold_miss + " - folds: " + f.five_fold_cv.folds_miss.map(function(x) { return "x" + x; }).join(", ") + '</div><div class="sub">The comps are split into five chronological folds; each fold is priced by a fit on the other four. The spread between folds is the honest variance of the curve.</div><h3>Walk-forward bootstrap - confidence band on the miss</h3><div class="formula">x' + f.wf_ci.lower_bound + " to x" + f.wf_ci.upper_bound + " - " + Math.round(100 * f.wf_ci.confidence) + '% bootstrap interval on the walk-forward median miss</div><h3>Odds recalibration - tested, ' + f.recalibrator.verdict + '</h3><div class="formula">raw Brier ' + f.recalibrator.raw_brier + " vs recalibrated Brier " + f.recalibrator.recalibrated_brier + '</div><div class="sub">' + esc(f.recalibrator.note) + '</div><h3>Honest limits</h3><ul class="notes"><li><b>Snapshot-only.</b> The run has no network: TVL, 7-day change, age and the comps are the whole evidence. A points program announced after ' + esc(R.as_of) + " is invisible to the board.</li><li><b>Comps are the market\'s own.</b> The 128 traded tokens include their own booms and busts; the curve prices the average launch market, not a promised one.</li><li><b>Odds are a category record, not a promise.</b> " + Math.round(1e3 * f.odds_base_brier) / 1e3 + " is the base rate\'s Brier score; a protocol can always be the exception.</li><li><b>Farm plans are playbooks, not verified routes.</b> The snapshot names no pools, assets or reward terms; the steps state the category\'s usual route and its costs, and the claim step always defers to the protocol\'s own pages.</li><li><b>The band is the honest part.</b> The median held-out miss is about x" + (f.ablation[2] ? f.ablation[2].loo_med_miss : "?") + ': treat any single FDV as the centre of a wide range, which is why every row shows the band and the odds separately.</li></ul></div><div class="panel"><h3>Market cap vs TVL, log-log - the curve the board is priced from</h3><canvas id="scatter" width="960" height="380"></canvas><div class="sub">Amber: the ' + R.live.length + " largest live comps, actual market cap. Green: the " + R.board_size + " board rows, implied FDV. Line: the fitted curve x " + f.dilution + " dilution, refit at runtime on every run.</div></div>";
+    h += '</tbody></table><div class="sub">Unit: value stages report median-miss multipliers (x); the token-odds row reports Brier scores. Leave-one-out refits on all but one comp and prices the held-out one; the walk-forward fits the oldest 65% of comps by listing date and prices the newest 35%. A stage stays only when it does not lose to the previous one on both tests.</div><h3>Calibration - the band every row carries</h3><div class="formula">FDV band: x' + Math.exp(f.band_q10).toFixed(2) + " to x" + Math.exp(f.band_q90).toFixed(2) + " (P10-P90) &nbsp; x" + Math.exp(f.band_q25).toFixed(2) + " to x" + Math.exp(f.band_q75).toFixed(2) + ' (P25-P75), from the held-out residuals</div><h3>Token odds, scored</h3><div class="sub">Category listing rates shrunk toward the global rate by 5. Brier score ' + f.odds_brier + " against the base rate's " + f.odds_base_brier + ': the odds beat guessing the global average, and the table on the TOKEN ODDS tab shows every category\'s record.</div><h3>Solver ablation - OLS vs Huber, refit on every run</h3><table><thead><tr><th>Solver</th><th class="num">LOO median miss</th><th class="num">Walk-forward median miss</th><th>Verdict</th></tr></thead><tbody><tr><td>OLS (least squares)</td><td class="num">x' + f.huber_vs_ols.ols_loo_med_miss + '</td><td class="num">x' + f.huber_vs_ols.ols_wf_med_miss + '</td><td class="status-' + ("ols" === f.huber_vs_ols.verdict ? "kept\">kept" : "dropped\">-") + '</td></tr><tr><td>Huber (robust)</td><td class="num">x' + f.huber_vs_ols.huber_loo_med_miss + '</td><td class="num">x' + f.huber_vs_ols.huber_wf_med_miss + '</td><td class="status-' + ("huber" === f.huber_vs_ols.verdict ? "kept\">kept" : "dropped\">-") + '</td></tr></tbody></table><div class="sub">Huber is kept only when its leave-one-out miss beats OLS by more than x0.02; otherwise the conservative OLS fit wins. The winning solver fits every number on this page.</div><h3>5-fold cross-validation</h3><div class="formula">overall median miss x' + f.five_fold_cv.overall_median_miss + " - fold range x" + f.five_fold_cv.min_fold_miss + " to x" + f.five_fold_cv.max_fold_miss + " - folds: " + f.five_fold_cv.folds_miss.map(function(x) { return "x" + x; }).join(", ") + '</div><div class="sub">The comps are split into five chronological folds; each fold is priced by a fit on the other four. The spread between folds is the honest variance of the curve.</div><h3>Walk-forward bootstrap - confidence band on the miss</h3><div class="formula">x' + f.wf_ci.lower_bound + " to x" + f.wf_ci.upper_bound + " - " + Math.round(100 * f.wf_ci.confidence) + '% bootstrap interval on the walk-forward median miss</div><h3>Odds recalibration - tested, ' + f.recalibrator.verdict + '</h3><div class="formula">raw Brier ' + f.recalibrator.raw_brier + " vs recalibrated Brier " + f.recalibrator.recalibrated_brier + '</div><div class="sub">' + esc(f.recalibrator.note) + '</div><h3>Honest limits</h3><ul class="notes"><li><b>Snapshot-only.</b> The run has no network: TVL, 7-day change, age and the comps are the whole evidence. A points program announced after ' + esc(R.as_of) + " is invisible to the board.</li><li><b>Comps are the market's own.</b> The 128 traded tokens include their own booms and busts; the curve prices the average launch market, not a promised one.</li><li><b>Odds are a category record, not a promise.</b> " + Math.round(1e3 * f.odds_base_brier) / 1e3 + " is the base rate's Brier score; a protocol can always be the exception.</li><li><b>Farm plans are playbooks, not verified routes.</b> The snapshot names no pools, assets or reward terms; the steps state the category's usual route and its costs, and the claim step always defers to the protocol's own pages.</li><li><b>The band is the honest part.</b> The median held-out miss is about x" + (f.ablation[2] ? f.ablation[2].loo_med_miss : "?") + ': treat any single FDV as the centre of a wide range, which is why every row shows the band and the odds separately.</li></ul></div><div class="panel"><h3>Market cap vs TVL, log-log - the curve the board is priced from</h3><canvas id="scatter" width="960" height="380"></canvas><div class="sub">Amber: the ' + R.live.length + " largest live comps, actual market cap. Green: the " + R.board_size + " board rows, implied FDV. Line: the fitted curve x " + f.dilution + " dilution, refit at runtime on every run.</div></div>";
 
     view.innerHTML = h;
 
     function renderScatter() {
       var cv = document.getElementById("scatter");
       if (!cv || !cv.getContext) return;
-      var ctx = cv.getContext("2d"),
-          W = cv.width, H = cv.height,
-          padL = 54, padB = 34, padT = 12, padR = 12,
-          pts = [];
+      var ctx = cv.getContext("2d");
+      var W = cv.width, H = cv.height;
+      var padL = 54, padB = 34, padT = 12, padR = 12;
+      var pts = [];
 
       R.live.forEach(function(r) { pts.push({ x: r[3], y: r[4], c: "#e8b64c" }); });
       R.rows.forEach(function(r) { pts.push({ x: r[I.tvl], y: r[I.fdv], c: "#3ddc97" }); });
@@ -530,7 +550,8 @@
       var xmin = 1 / 0, xmax = 0;
       pts.forEach(function(p) {
         var l = Math.log10(Math.max(1, p.x));
-        l < xmin && (xmin = l); l > xmax && (xmax = l);
+        l < xmin && (xmin = l);
+        l > xmax && (xmax = l);
       });
 
       var d, ymin = 4, ymax = 0;
@@ -574,10 +595,10 @@
 
       ctx.globalAlpha = 1; ctx.strokeStyle = "#3ddc97"; ctx.lineWidth = 2; ctx.beginPath();
       for (var i = 0; i <= 60; i++) {
-        var lx = xmin + (xmax - xmin) * i / 60,
-            fdv = Math.exp(R.fit.curve_a + R.fit.curve_b * Math.log(Math.pow(10, lx))) * R.fit.dilution,
-            px = padL + (lx - xmin) / (xmax - xmin) * (W - padL - padR),
-            py = Y(fdv);
+        var lx = xmin + (xmax - xmin) * i / 60;
+        var fdv = Math.exp(R.fit.curve_a + R.fit.curve_b * Math.log(Math.pow(10, lx))) * R.fit.dilution;
+        var px = padL + (lx - xmin) / (xmax - xmin) * (W - padL - padR);
+        var py = Y(fdv);
         0 === i ? ctx.moveTo(px, py) : ctx.lineTo(px, py);
       }
       ctx.stroke();
@@ -606,8 +627,7 @@
   }
 
   function render() {
-    var h;
-    h = state.detail ? "protocol=" + state.detail : state.watchOnly && "board" === state.tab ? "watchlist" : state.tab;
+    var h = state.detail ? "protocol=" + state.detail : state.watchOnly && "board" === state.tab ? "watchlist" : state.tab;
     if ("#" + h !== location.hash) history.replaceState(null, "", "#" + h);
     renderTabs();
     if (state.detail) return renderDetail(state.detail);

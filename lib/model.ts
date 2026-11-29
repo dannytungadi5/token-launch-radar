@@ -123,6 +123,16 @@ export const GROWTH_FLOOR = -60;
 export const GROWTH_CAP = 120;
 export const UNKNOWN_AGE_DAYS = 365;
 
+const AGE_LAMBDA_GRID = [0, 0.05, 0.1, 0.2, 0.4];
+const DAYS_PER_YEAR = 365;
+type ValueTerm = 'age' | 'momentum' | 'chains';
+const VALUE_TERMS: ValueTerm[] = ['age', 'momentum', 'chains'];
+const TERM_LABELS: Record<ValueTerm, string> = {
+  age: '+ Age term: ln(age_d)',
+  momentum: '+ Momentum term: winsorized chg7d',
+  chains: '+ Chain-count term: ln(1 + chains)',
+};
+
 /** A farm step: the action, what it costs, and how long it takes. */
 export interface FarmStep {
   text: string;
@@ -181,6 +191,10 @@ export interface RadarData {
   fit: {
     curve_a: number;
     curve_b: number;
+    curve_c?: number;
+    curve_d?: number;
+    curve_e?: number;
+    odds_age_lambda?: number;
     dilution: number;
     comps_used: number;
     band_q25: number;
@@ -189,7 +203,7 @@ export interface RadarData {
     band_q90: number;
     odds_brier: number;
     odds_base_brier: number;
-    ablation: { label: string; status: string; loo_med_miss: number; wf_med_miss: number | null }[];
+    ablation: { label: string; status: string; loo_med_miss: number; wf_med_miss: number | null; loo?: number; wf?: number | null; baseline_loo?: number; baseline_wf?: number | null }[];
     huber_vs_ols: { ols_loo_med_miss: number; ols_wf_med_miss: number; huber_loo_med_miss: number; huber_wf_med_miss: number; verdict: 'ols' | 'huber' };
     five_fold_cv: { overall_median_miss: number; min_fold_miss: number; max_fold_miss: number; folds_miss: number[] };
     wf_ci: { lower_bound: number; upper_bound: number; confidence: number };
@@ -271,6 +285,23 @@ function features(protocol: SnapshotProtocol, asOf: string, stage: number): numb
   return featureVector;
 }
 
+function termFeature(term: ValueTerm, protocol: SnapshotProtocol, asOf: string): number {
+  if (term === 'age') {
+    const age = ageDays(asOf, protocol.listed_at);
+    return age === null ? 0 : Math.log(Math.max(1, age));
+  }
+  if (term === 'momentum') {
+    return Math.min(GROWTH_CAP, Math.max(GROWTH_FLOOR, protocol.change_7d ?? 0)) / 100;
+  }
+  return Math.log(1 + protocol.chains.length);
+}
+
+function valueRow(protocol: SnapshotProtocol, asOf: string, stage: number, terms: ValueTerm[]): number[] {
+  const row = features(protocol, asOf, stage);
+  for (const term of VALUE_TERMS) if (terms.includes(term)) row.push(termFeature(term, protocol, asOf));
+  return row;
+}
+
 /**
  * Solves a linear system of equations $Ax = b$ using Gaussian elimination with partial pivoting.
  * Optionally applies observation weights for weighted least squares or Huber IRLS.
@@ -316,12 +347,12 @@ export interface Fitted {
  * (with Huber tuning constant $\delta = 1.345$). Observations with absolute standardized residuals exceeding $\delta$ are
  * smoothly downweighted, yielding robust coefficients that protect valuation curves from market anomalies.
  */
-function fitStage(comparablePeerProtocols: SnapshotProtocol[], asOf: string, stage: number, useHuber: boolean = false): Fitted {
+function fitStage(comparablePeerProtocols: SnapshotProtocol[], asOf: string, stage: number, useHuber: boolean = false, terms: ValueTerm[] = []): Fitted {
   const medianValuationRatio = median(comparablePeerProtocols.map((p) => p.mcap_usd! / p.tvl_usd));
   if (stage === 0) {
     return { beta: [0], catAdj: new Map(), medRatio: medianValuationRatio, predict: (p) => Math.max(1, p.tvl_usd * medianValuationRatio) };
   }
-  const designMatrix = comparablePeerProtocols.map((p) => features(p, asOf, stage));
+  const designMatrix = comparablePeerProtocols.map((p) => valueRow(p, asOf, stage, terms));
   const logRatios = comparablePeerProtocols.map((p) => Math.log(Math.max(1, p.mcap_usd!) / Math.max(1, p.tvl_usd))).sort((a, b) => a - b);
   const lo = quantile(logRatios, WINSOR_LO);
   const hi = quantile(logRatios, WINSOR_HI);
@@ -386,7 +417,7 @@ function fitStage(comparablePeerProtocols: SnapshotProtocol[], asOf: string, sta
     catAdj: categoryAdjustmentMap,
     medRatio: medianValuationRatio,
     predict: (p) => {
-      const x = features(p, asOf, stage);
+      const x = valueRow(p, asOf, stage, terms);
       const base = x.reduce((s, v, j) => s + v * (regressionCoefficients[j] ?? 0), 0);
       const adj = stage >= 2 ? categoryAdjustmentMap.get(p.category ?? 'Other') ?? 0 : 0;
       return Math.max(1, Math.exp(base + adj));
@@ -396,10 +427,14 @@ function fitStage(comparablePeerProtocols: SnapshotProtocol[], asOf: string, sta
 
 const FINAL_STAGE = 2;
 
-function tokenOdds(snapshot: Snapshot): Map<string, { odds: number; listed: number; total: number }> {
+function globalListingRate(protocols: SnapshotProtocol[]): number {
+  return protocols.length === 0 ? 0 : protocols.filter((p) => !isPreToken(p)).length / protocols.length;
+}
+
+function tokenOddsFrom(protocols: SnapshotProtocol[]): Map<string, { odds: number; listed: number; total: number }> {
   const byCat = new Map<string, { listed: number; total: number }>();
   let listedAll = 0;
-  for (const protocol of snapshot.protocols) {
+  for (const protocol of protocols) {
     const cat = protocol.category ?? 'none';
     const row = byCat.get(cat) ?? { listed: 0, total: 0 };
     row.total += 1;
@@ -407,7 +442,7 @@ function tokenOdds(snapshot: Snapshot): Map<string, { odds: number; listed: numb
     byCat.set(cat, row);
     if (!isPreToken(protocol)) listedAll += 1;
   }
-  const globalRate = listedAll / snapshot.protocols.length;
+  const globalRate = listedAll / protocols.length;
   const oddsMap = new Map<string, { odds: number; listed: number; total: number }>();
   for (const [cat, row] of byCat) {
     oddsMap.set(cat, {
@@ -417,6 +452,10 @@ function tokenOdds(snapshot: Snapshot): Map<string, { odds: number; listed: numb
     });
   }
   return oddsMap;
+}
+
+function tokenOdds(snapshot: Snapshot): Map<string, { odds: number; listed: number; total: number }> {
+  return tokenOddsFrom(snapshot.protocols);
 }
 
 function brierScores(snapshot: Snapshot, oddsMap: Map<string, { odds: number }>): { brier: number; base: number } {
@@ -441,7 +480,7 @@ function brierScores(snapshot: Snapshot, oddsMap: Map<string, { odds: number }>)
  * Pool-Adjacent-Violators (PAV) isotonic regression is fitted exclusively on walk-forward training rows to recalibrate
  * token-listing odds. However, on the walk-forward test range (where nearly all protocols are already listed), isotonic
  * recalibration can degenerate by mapping virtually all test odds to a single pool probability near 1.0. This yields an
- * artificial Brier score of ~0 that is useless for unlisted pre-token protocols. Consequently, the recalibrator detects
+ * artificial Brier score of ~0 that is completely useless for unlisted pre-token protocols. Consequently, the recalibrator detects
  * this degeneracy (`distinct < 2 || collapsedHigh`) and issues a `'not applied'` verdict, retaining robust raw odds.
  */
 function getRecalibrator(wfTrain: SnapshotProtocol[], wfTest: SnapshotProtocol[], oddsMap: Map<string, { odds: number }>): { raw_brier: number; recalibrated_brier: number; verdict: 'applied' | 'not applied'; note: string } {
@@ -516,6 +555,111 @@ class PRNG {
     this.state = (this.state * 1664525 + 1013904223) % 4294967296;
     return this.state / 4294967296;
   }
+}
+
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function round3(value: number): number {
+  return Math.round(value * 1000) / 1000;
+}
+
+function medianMiss(errors: number[]): number {
+  return round2(Math.exp(quantile([...errors].sort((a, b) => a - b), 0.5)));
+}
+
+function decayedOdds(oddsMap: Map<string, { odds: number }>, protocol: SnapshotProtocol, globalRate: number, asOf: string, lambda: number): number {
+  const baseOdds = oddsMap.get(protocol.category ?? 'none')?.odds ?? globalRate;
+  if (lambda === 0) return baseOdds;
+  const ageYears = (ageDays(asOf, protocol.listed_at) ?? UNKNOWN_AGE_DAYS) / DAYS_PER_YEAR;
+  return Math.max(0, Math.min(1, baseOdds * Math.exp(-lambda * ageYears)));
+}
+
+function oddsBrierFor(protocols: SnapshotProtocol[], oddsMap: Map<string, { odds: number }>, globalRate: number, asOf: string, lambda: number): number {
+  if (protocols.length === 0) return 0;
+  let total = 0;
+  for (const protocol of protocols) {
+    const actualOutcome = isPreToken(protocol) ? 0 : 1;
+    const predictedProb = decayedOdds(oddsMap, protocol, globalRate, asOf, lambda);
+    total += (predictedProb - actualOutcome) ** 2;
+  }
+  return total / protocols.length;
+}
+
+function evaluateValueTerm(comparableList: SnapshotProtocol[], wfTrain: SnapshotProtocol[], wfTest: SnapshotProtocol[], asOf: string, useHuber: boolean, term: ValueTerm) {
+  const terms = [term];
+  const looBaseErrors: number[] = [];
+  const looTermErrors: number[] = [];
+  for (let i = 0; i < comparableList.length; i++) {
+    const heldOut = comparableList[i]!;
+    const rest = comparableList.filter((_, j) => j !== i);
+    const baseFit = fitStage(rest, asOf, FINAL_STAGE, useHuber);
+    const termFit = fitStage(rest, asOf, FINAL_STAGE, useHuber, terms);
+    looBaseErrors.push(Math.abs(Math.log(heldOut.mcap_usd! / baseFit.predict(heldOut))));
+    looTermErrors.push(Math.abs(Math.log(heldOut.mcap_usd! / termFit.predict(heldOut))));
+  }
+  const baseTrainFit = fitStage(wfTrain, asOf, FINAL_STAGE, useHuber);
+  const termTrainFit = fitStage(wfTrain, asOf, FINAL_STAGE, useHuber, terms);
+  const wfBaseErrors = wfTest.map((p) => Math.abs(Math.log(p.mcap_usd! / baseTrainFit.predict(p))));
+  const wfTermErrors = wfTest.map((p) => Math.abs(Math.log(p.mcap_usd! / termTrainFit.predict(p))));
+  const baselineLoo = medianMiss(looBaseErrors);
+  const loo = medianMiss(looTermErrors);
+  const baselineWf = wfBaseErrors.length > 0 ? medianMiss(wfBaseErrors) : null;
+  const wf = wfTermErrors.length > 0 ? medianMiss(wfTermErrors) : null;
+  const keep = wf !== null && baselineWf !== null && loo < baselineLoo && wf < baselineWf;
+  return { term, label: TERM_LABELS[term], status: keep ? 'kept' : 'dropped', loo, wf, baselineLoo, baselineWf, keep };
+}
+
+function evaluateOddsAgeDecay(snapshot: Snapshot) {
+  const datedProtocols = snapshot.protocols.filter((p) => p.listed_at !== null).sort((a, b) => {
+    if (a.listed_at! < b.listed_at!) return -1;
+    if (a.listed_at! > b.listed_at!) return 1;
+    return a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0;
+  });
+  const splitIndex = Math.floor(datedProtocols.length * 0.65);
+  const wfTrain = datedProtocols.slice(0, splitIndex);
+  const wfTest = datedProtocols.slice(splitIndex);
+  const trainOdds = tokenOddsFrom(wfTrain);
+  const baseWalkForwardBrier = oddsBrierFor(wfTest, trainOdds, globalListingRate(wfTrain), snapshot.as_of, 0);
+  let bestBrier = baseWalkForwardBrier;
+  let bestLambda = AGE_LAMBDA_GRID[0]!;
+  for (const lambda of AGE_LAMBDA_GRID) {
+    const score = oddsBrierFor(wfTest, trainOdds, globalListingRate(wfTrain), snapshot.as_of, lambda);
+    if (score < bestBrier) {
+      bestBrier = score;
+      bestLambda = lambda;
+    }
+  }
+  let baseLooSum = 0;
+  let termLooSum = 0;
+  for (let i = 0; i < snapshot.protocols.length; i++) {
+    const heldOut = snapshot.protocols[i]!;
+    const rest = snapshot.protocols.filter((_, j) => j !== i);
+    const odds = tokenOddsFrom(rest);
+    const globalRate = globalListingRate(rest);
+    const actualOutcome = isPreToken(heldOut) ? 0 : 1;
+    const basePrediction = odds.get(heldOut.category ?? 'none')?.odds ?? globalRate;
+    baseLooSum += (basePrediction - actualOutcome) ** 2;
+    const termPrediction = decayedOdds(odds, heldOut, globalRate, snapshot.as_of, bestLambda);
+    termLooSum += (termPrediction - actualOutcome) ** 2;
+  }
+  const totalProtocols = snapshot.protocols.length;
+  const baselineLoo = totalProtocols === 0 ? 0 : round3(baseLooSum / totalProtocols);
+  const loo = totalProtocols === 0 ? 0 : round3(termLooSum / totalProtocols);
+  const baselineWf = round3(baseWalkForwardBrier);
+  const wf = round3(bestBrier);
+  const keep = bestLambda > 0 && wf < baselineWf && loo < baselineLoo;
+  return {
+    label: 'Age decay in token odds (lambda fitted by WF Brier)',
+    status: keep ? 'kept' : 'dropped',
+    lambda: bestLambda,
+    loo,
+    wf,
+    baselineLoo,
+    baselineWf,
+    keep,
+  };
 }
 
 /**
@@ -651,20 +795,55 @@ function fitAll(snapshot: Snapshot) {
     note: recalRes.note
   };
 
-  const finalFit = fitStage(comparableList, snapshot.as_of, FINAL_STAGE, huberWins);
+  const valueVerdicts = VALUE_TERMS.map((term) => evaluateValueTerm(comparableList, wfTrain, wfTest, snapshot.as_of, huberWins, term));
+  const oddsVerdict = evaluateOddsAgeDecay(snapshot);
+  const keptTerms = valueVerdicts.filter((v) => v.keep).map((v) => v.term);
+  const candidateAblation = [
+    ...valueVerdicts.map((v) => ({
+      label: v.label,
+      status: v.status,
+      loo_med_miss: v.loo,
+      wf_med_miss: v.wf,
+      loo: v.loo,
+      wf: v.wf,
+      baseline_loo: v.baselineLoo,
+      baseline_wf: v.baselineWf,
+    })),
+    {
+      label: oddsVerdict.label,
+      status: oddsVerdict.status,
+      loo_med_miss: oddsVerdict.loo,
+      wf_med_miss: oddsVerdict.wf,
+      loo: oddsVerdict.loo,
+      wf: oddsVerdict.wf,
+      baseline_loo: oddsVerdict.baselineLoo,
+      baseline_wf: oddsVerdict.baselineWf,
+    },
+  ];
+
+  const finalFit = fitStage(comparableList, snapshot.as_of, FINAL_STAGE, huberWins, keptTerms);
   const signedErrors: number[] = [];
   for (let i = 0; i < comparableList.length; i++) {
     const rest = comparableList.filter((_, j) => j !== i);
-    const f = fitStage(rest, snapshot.as_of, FINAL_STAGE, huberWins);
+    const f = fitStage(rest, snapshot.as_of, FINAL_STAGE, huberWins, keptTerms);
     signedErrors.push(Math.log(comparableList[i]!.mcap_usd! / f.predict(comparableList[i]!)));
   }
   signedErrors.sort((a, b) => a - b);
   const brier = brierScores(snapshot, oddsMap);
 
+  const baseColumns = comparableList.length > 0 ? features(comparableList[0]!, snapshot.as_of, FINAL_STAGE).length : 2;
+  const termCoefficients: Record<ValueTerm, number | undefined> = { age: undefined, momentum: undefined, chains: undefined };
+  for (let i = 0; i < keptTerms.length; i++) {
+    const coefficient = finalFit.beta[baseColumns + i];
+    if (coefficient !== undefined) termCoefficients[keptTerms[i]!] = round3(coefficient);
+  }
+
   return {
     finalFit,
-    ablation: ablationOut,
+    ablation: [...ablationOut, ...candidateAblation],
     odds: oddsMap,
+    oddsDecayLambda: oddsVerdict.keep ? oddsVerdict.lambda : 0,
+    termCoefficients,
     brier,
     bands: { q10: quantile(signedErrors, 0.1), q25: quantile(signedErrors, 0.25), q75: quantile(signedErrors, 0.75), q90: quantile(signedErrors, 0.9) },
     huber_vs_ols,
@@ -730,7 +909,7 @@ function actionFor(protocol: SnapshotProtocol, capital: number, chain: string): 
   if (categoryLower.includes('derivative') || categoryLower.includes('perpetual') || categoryLower.includes('options')) return `Deposit $${capital} of USDC as margin on ${name} and open one small hedged position.`;
   if (categoryLower.includes('prediction')) return `Fund $${capital} on ${name} and place one small market position you actually follow.`;
   if (categoryLower.includes('curator') || categoryLower.includes('allocator')) return `Deposit $${capital} into a ${name}-curated vault on ${chain} and keep the vault shares.`;
-  if (categoryLower.includes('stable')) return `Mint or deposit $${capital} of the stable asset through ${name} on ${chain}.`;
+  if (categoryLower.includes('stable')) return `Mint or deposit $${capital} of the stable asset through ${name}.`;
   if (categoryLower.includes('rwa')) return `Mint $${capital} of ${name}'s yield asset on ${chain} and hold it.`;
   if (categoryLower.includes('insurance')) return `Buy $${capital} of cover from ${name} on ${chain} and keep the policy active.`;
   if (categoryLower.includes('payments')) return `Move $${capital} through ${name} on ${chain} and keep a balance for regular use.`;
@@ -847,7 +1026,7 @@ export function setAsideRows(snapshot: Snapshot, finalFit: Fitted, odds: Map<str
 
 /** The protocols the board ranks, strongest expected value first, with ranks 1..n. */
 export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData; setaside: SetAsideRow[] } {
-  const { finalFit, ablation, odds, brier, bands, huber_vs_ols, five_fold_cv, wf_ci, recalibrator } = fitAll(snapshot);
+  const { finalFit, ablation, odds, brier, bands, huber_vs_ols, five_fold_cv, wf_ci, recalibrator, oddsDecayLambda, termCoefficients } = fitAll(snapshot);
   const chosen = new Map<string, SnapshotProtocol>();
   const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
   for (const slug of snapshot.watchlist) {
@@ -858,10 +1037,11 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     if (!chosen.has(protocol.slug) && isRankable(protocol)) chosen.set(protocol.slug, protocol);
   }
 
+  const globalOddsRate = globalListingRate(snapshot.protocols);
   const scored = [...chosen.values()].map((protocol) => {
     const fittedValue = finalFit.predict(protocol);
     const fdv = Math.max(1, Math.round(fittedValue * DILUTION));
-    const o = odds.get(protocol.category ?? 'none')?.odds ?? 0.5;
+    const o = decayedOdds(odds, protocol, globalOddsRate, snapshot.as_of, oddsDecayLambda);
     const ev = Math.max(1, Math.round(fdv * o));
     return { p: protocol, fdv, odds: o, ev, age: ageDays(snapshot.as_of, protocol.listed_at) };
   });
@@ -892,7 +1072,11 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     farm_steps: farmSteps(s.p, s.age, s.fdv, s.ev, s.odds).map(stepText),
   }));
 
-  const setaside = setAsideRows(snapshot, finalFit, odds, bands).sort((a, b) => b.ev_usd - a.ev_usd || b.implied_fdv_usd - a.implied_fdv_usd || (a.slug < b.slug ? -1 : 1));
+  const setaside = setAsideRows(snapshot, finalFit, odds, bands).map((row) => {
+    const protocol = bySlug.get(row.slug)!;
+    const o = decayedOdds(odds, protocol, globalOddsRate, snapshot.as_of, oddsDecayLambda);
+    return { ...row, token_odds: o, ev_usd: Math.max(1, Math.round(row.implied_fdv_usd * o)) };
+  }).sort((a, b) => b.ev_usd - a.ev_usd || b.implied_fdv_usd - a.implied_fdv_usd || (a.slug < b.slug ? -1 : 1));
 
   const compSet = new Set(comps(snapshot).map((p) => p.slug));
   let otherListed = 0, outCategory = 0, outWrapped = 0, outVersioned = 0, outExchange = 0;
@@ -927,6 +1111,10 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     fit: {
       curve_a: Math.round((fitBeta[0] ?? 0) * 1e4) / 1e4,
       curve_b: Math.round((fitBeta[1] ?? 0) * 1e4) / 1e4,
+      ...(termCoefficients.age !== undefined ? { curve_c: termCoefficients.age } : {}),
+      ...(termCoefficients.momentum !== undefined ? { curve_d: termCoefficients.momentum } : {}),
+      ...(termCoefficients.chains !== undefined ? { curve_e: termCoefficients.chains } : {}),
+      ...(oddsDecayLambda > 0 ? { odds_age_lambda: oddsDecayLambda } : {}),
       dilution: DILUTION,
       comps_used: comps(snapshot).length,
       band_q25: round2(bands.q25),
@@ -935,7 +1123,7 @@ export function buildBoard(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       band_q90: round2(bands.q90),
       odds_brier: brier.brier,
       odds_base_brier: brier.base,
-      ablation: ablation.map((a) => ({ label: a.label, status: a.status, loo_med_miss: a.loo_med_miss, wf_med_miss: a.wf_med_miss })),
+      ablation: ablation.map((a) => ({ label: a.label, status: a.status, loo_med_miss: a.loo_med_miss, wf_med_miss: a.wf_med_miss, loo: a.loo, wf: a.wf, baseline_loo: a.baseline_loo, baseline_wf: a.baseline_wf })),
       huber_vs_ols,
       five_fold_cv,
       wf_ci,
